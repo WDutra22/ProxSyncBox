@@ -12,6 +12,8 @@ from utils import BYTES_IN_GB # For conversion
 from config_models import ProxmoxNodeConfig # For type hinting
 logger = logging.getLogger(__name__)
 
+DEFAULT_PROXMOX_TIMEOUT_SECONDS = 30
+
 def get_proxmox_api_client(config) -> Optional[ProxmoxAPI]: # config is ProxmoxNodeConfig
     """Creates and returns a ProxmoxAPI client."""
     try:
@@ -20,7 +22,8 @@ def get_proxmox_api_client(config) -> Optional[ProxmoxAPI]: # config is ProxmoxN
             user=config.user,
             token_name=config.token_name,
             token_value=config.token_secret,
-            verify_ssl=config.verify_ssl
+            verify_ssl=config.verify_ssl,
+            timeout=DEFAULT_PROXMOX_TIMEOUT_SECONDS,
         )
     except Exception as e:
         logger.error(f"Failed to connect to Proxmox host {config.host}: {e}") 
@@ -313,7 +316,11 @@ def _process_resource_config(
         # Merge summary data with detailed config data
         full_data = {**resource_summary, **config}
         full_data["type"] = resource_type
-        full_data["actual_status"] = get_proxmox_vm_status(proxmox_api, proxmox_node_name, full_data)
+        # The node's qemu/lxc listing already contains the current status, so avoid
+        # an extra status request unless the field is unexpectedly missing.
+        full_data["actual_status"] = resource_summary.get("status") or get_proxmox_vm_status(
+            proxmox_api, proxmox_node_name, full_data
+        )
         full_data["proxmox_description"] = config.get("description", "")
         full_data["proxmox_ostype"] = config.get("ostype")
         full_data["proxmox_tags"] = config.get("tags", "")

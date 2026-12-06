@@ -1,5 +1,6 @@
-PyQt6
-proxmoxer
-pynetbox
-python-dotenv
-requests
+PyQt6>=6.5
+proxmoxer>=2.0
+pynetbox>=7.0
+python-dotenv>=1.0
+requests>=2.31
+paramiko>=3.0

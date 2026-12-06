@@ -16,7 +16,7 @@ class ProxmoxNodeConfig:
     netbox_node_manufacturer_name: Optional[str] = field(default=None)
     netbox_node_device_type_name: Optional[str] = field(default=None)
     netbox_node_platform_name: Optional[str] = field(default=None) # Optional, can be filled by the PVE version
-    verify_ssl: bool = field(default=False)
+    verify_ssl: bool = field(default=True)
     # SSH settings for fetching MAC addresses directly from the node
     enable_ssh_mac_fetch: bool = field(default=False) # Toggle for SSH MAC fetching
     ssh_host: Optional[str] = field(default=None) # Can be different from API host if needed, otherwise defaults to API host
@@ -34,4 +34,5 @@ class GlobalSettings:
     netbox_url: Optional[str] = None
     netbox_token: Optional[str] = None
     netbox_cluster_type_name: str = field(default="Proxmox VE")
+    netbox_verify_ssl: bool = field(default=True)
     log_level: str = field(default="INFO")

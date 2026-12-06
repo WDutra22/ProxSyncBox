@@ -9,28 +9,48 @@ from utils import (
 )
 
 logger = logging.getLogger(__name__)
-logger.setLevel(logging.DEBUG) # Ensure DEBUG messages from this module are processed
 
-def get_netbox_api_client(netbox_url: Optional[str], netbox_token: Optional[str]) -> Optional[pynetbox.api]:
+DEFAULT_NETBOX_TIMEOUT_SECONDS = 30
+
+
+class _TimeoutSession(requests.Session):
+    """requests.Session with a default timeout for every request."""
+
+    def __init__(self, timeout: int = DEFAULT_NETBOX_TIMEOUT_SECONDS):
+        super().__init__()
+        self.default_timeout = timeout
+
+    def request(self, method, url, *args, **kwargs):
+        kwargs.setdefault("timeout", self.default_timeout)
+        return super().request(method, url, *args, **kwargs)
+
+
+def get_netbox_api_client(
+    netbox_url: Optional[str],
+    netbox_token: Optional[str],
+    verify_ssl: bool = True,
+    timeout: int = DEFAULT_NETBOX_TIMEOUT_SECONDS,
+) -> Optional[pynetbox.api]:
     """Creates and returns a pynetbox API client."""
     if not netbox_url or not netbox_token:
         logger.error("NetBox URL or Token not configured.")
         return None
 
-    # You should handle SSL verification according to your environment's security requirements
-    
-    session = requests.Session()
-    session.verify = False # Ajuste conforme sua necessidade de SSL
-    if not session.verify:
-        if hasattr(requests.packages, 'urllib3'): # Check if urllib3 is part of requests
-            requests.packages.urllib3.disable_warnings(requests.packages.urllib3.exceptions.InsecureRequestWarning)
-    
+    session = _TimeoutSession(timeout=timeout)
+    session.verify = verify_ssl
+    if not verify_ssl:
+        try:
+            import urllib3
+            urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+        except Exception:
+            pass
+
     try:
         nb = pynetbox.api(netbox_url, token=str(netbox_token))
         nb.http_session = session
         return nb
     except Exception as e:
-        logger.error(f"Failed to connect to the NetBox API at {netbox_url}: {e}")
+        logger.error(f"Failed to initialize the NetBox API client for {netbox_url}: {e}")
         return None
 
 def get_existing_vms(nb: pynetbox.api) -> Dict[str, Any]:
@@ -46,20 +66,25 @@ def get_or_create_netbox_tags(nb: pynetbox.api, tag_names: List[str]) -> List[Di
     if not nb: return []
     tag_ids = []
     for name in tag_names:
+        slug = name.lower().replace(" ", "-")
         tag = nb.extras.tags.get(name=name)
         if not tag:
-            simple_slug = name.lower().replace(" ", "-")
-            tag = nb.extras.tags.get(slug=simple_slug)
+            tag = nb.extras.tags.get(slug=slug)
         if not tag: # If neither name nor slug match, create the tag
             logger.info(f"Creating tag in NetBox: {name}")
             try:
-                tag = nb.extras.tags.create(name=name, slug=name.lower().replace(" ", "-"))
+                tag = nb.extras.tags.create(name=name, slug=slug)
             except pynetbox.core.query.RequestError as e:
-                logger.error(f"Error creating tag '{name}': {e.error if hasattr(e, 'error') else e}")
-                continue
+                error_message = str(e.error if hasattr(e, 'error') else e)
+                if "unique constraint" in error_message.lower() or "already exists" in error_message.lower():
+                    tag = nb.extras.tags.get(name=name) or nb.extras.tags.get(slug=slug)
+                else:
+                    logger.error(f"Error creating tag '{name}': {error_message}")
+                    continue
         if tag:
             tag_ids.append({"id": tag.id})
     return tag_ids
+
 
 def get_or_create_cluster(nb: pynetbox.api, cluster_name: str, cluster_type_name: str) -> Optional[Any]:
     if not nb or not cluster_type_name: return None # Added check for cluster_type_name
@@ -67,23 +92,19 @@ def get_or_create_cluster(nb: pynetbox.api, cluster_name: str, cluster_type_name
     if cluster: # Cluster found
         logger.info(f"Cluster '{cluster_name}' found with ID: {cluster.id}")
         return cluster
-    else: # Cluster not found, try to create it
-        logger.info(f"Cluster '{cluster_name}' not found. Attempting to create it...")
-        cluster_type = nb.virtualization.cluster_types.get(name=cluster_type_name)
-        if not cluster_type: # If cluster type doesn't exist, create it
-            logger.info(f"Cluster type '{cluster_type_name}' not found. Creating...")
-            try:
-                cluster_type = nb.virtualization.cluster_types.create(name=cluster_type_name, slug=cluster_type_name.lower().replace(" ", "-"))
-            except pynetbox.core.query.RequestError as e:
-                logger.error(f"Error creating cluster type '{cluster_type_name}': {e.error if hasattr(e, 'error') else e}")
-                return None
-        try:
-            cluster = nb.virtualization.clusters.create(name=cluster_name, type=cluster_type.id) # Use cluster type ID
-            logger.info(f"Cluster '{cluster_name}' created with ID: {cluster.id}")
-            return cluster
-        except pynetbox.core.query.RequestError as e:
-            logger.error(f"Error creating cluster '{cluster_name}': {e.error if hasattr(e, 'error') else e}")
-            return None
+
+    logger.info(f"Cluster '{cluster_name}' not found. Attempting to create it...")
+    cluster_type = get_or_create_cluster_type(nb, cluster_type_name)
+    if not cluster_type:
+        logger.error(f"Cluster type '{cluster_type_name}' is not available; cannot create cluster '{cluster_name}'.")
+        return None
+    try:
+        cluster = nb.virtualization.clusters.create(name=cluster_name, type=cluster_type.id) # Use cluster type ID
+        logger.info(f"Cluster '{cluster_name}' created with ID: {cluster.id}")
+        return cluster
+    except pynetbox.core.query.RequestError as e:
+        logger.error(f"Error creating cluster '{cluster_name}': {e.error if hasattr(e, 'error') else e}")
+        return None
 
 def get_or_create_cluster_type(nb: pynetbox.api, cluster_type_name: str) -> Optional[Any]:
     """
@@ -134,16 +155,26 @@ def get_or_create_netbox_platform(nb: pynetbox.api, platform_name: str) -> Optio
         logger.error(f"Unexpected error creating platform '{platform_name}': {e_gen}", exc_info=True)
         return None
 
-def get_or_create_netbox_vlan(nb: pynetbox.api, vlan_id: int, vlan_name_prefix: str = "VLAN_") -> Optional[int]:
+def get_or_create_netbox_vlan(
+    nb: pynetbox.api,
+    vlan_id: int,
+    vlan_name_prefix: str = "VLAN_",
+    site_id: Optional[int] = None,
+) -> Optional[int]:
     if not nb or not vlan_id: return None
     vlan_name = f"{vlan_name_prefix}{vlan_id}"
-    vlans = nb.ipam.vlans.filter(vid=vlan_id)
+    filters = {"vid": vlan_id}
+    if site_id is not None:
+        filters["site_id"] = site_id
+    vlans = list(nb.ipam.vlans.filter(**filters))
     if vlans: return vlans[0].id
 
     logger.info(f"VLAN VID {vlan_id} (name: {vlan_name}) not found. Creating...")
     try:
-        # Considere adicionar 'site': site_id se necessário para sua configuração NetBox
-        created_vlan = nb.ipam.vlans.create(name=vlan_name, vid=vlan_id)
+        create_payload = {"name": vlan_name, "vid": vlan_id}
+        if site_id is not None:
+            create_payload["site"] = site_id
+        created_vlan = nb.ipam.vlans.create(**create_payload)
         return created_vlan.id
     except pynetbox.core.query.RequestError as e:
         logger.error(f"Error creating VLAN VID {vlan_id}: {e.error if hasattr(e, 'error') else e}")
@@ -347,6 +378,14 @@ def get_or_create_device_role(nb: pynetbox.api, role_name: str, role_slug: Optio
         logger.error(f"Error creating Device Role '{role_name}': {e.error if hasattr(e, 'error') else e}")
         return None
 
+def _custom_fields_subset_changed(current: Optional[Dict[str, Any]], desired: Optional[Dict[str, Any]]) -> bool:
+    """Compares only the custom fields present in the desired payload."""
+    if not desired:
+        return False
+    current = current or {}
+    return any(current.get(key) != value for key, value in desired.items())
+
+
 def get_or_create_device_interface(
     nb: pynetbox.api, 
     device_id: int, 
@@ -373,7 +412,7 @@ def get_or_create_device_interface(
         if existing_iface.type != iface_type: update_payload["type"] = iface_type
         if existing_iface.enabled != enabled: update_payload["enabled"] = enabled
         if description and existing_iface.description != description: update_payload["description"] = description
-        if custom_fields and existing_iface.custom_fields != custom_fields: update_payload["custom_fields"] = custom_fields
+        if custom_fields and _custom_fields_subset_changed(existing_iface.custom_fields, custom_fields): update_payload["custom_fields"] = custom_fields
         # Adicionar mais campos se necessário (mtu, etc.)
         if update_payload: # If there are changes, update the interface
             logger.info(f"Updating interface '{iface_name}' (ID: {existing_iface.id}) on device ID {device_id}. Payload: {update_payload}")

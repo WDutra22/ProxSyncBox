@@ -1,12 +1,13 @@
 import sys
 import logging
+import re
 from PyQt6.QtWidgets import (
     QApplication, QDialog, QVBoxLayout, QHBoxLayout, QTabWidget, QWidget,
     QFormLayout, QLineEdit, QPushButton, QListWidget, QListWidgetItem, QSizePolicy,
-    QMessageBox, QCheckBox, QDialogButtonBox, QLabel, QScrollArea
+    QMessageBox, QCheckBox, QComboBox, QDialogButtonBox, QLabel, QScrollArea
 )
 from PyQt6.QtCore import Qt
-from typing import Optional, List, Tuple, cast, Type # Added cast and Type for better type hinting
+from typing import Optional, List, Tuple
 
 from config_models import GlobalSettings, ProxmoxNodeConfig # Para type hinting e defaults
 from dataclasses import fields, asdict
@@ -69,6 +70,8 @@ class NodeEditDialog(QDialog):
                 if field_info.name == "id_name" and self.original_id_name:
                     widget.setReadOnly(True) # Make id_name non-editable for existing nodes
                     tooltip_text = "Unique identifier for this configuration. Cannot be changed for existing nodes."
+                if field_info.name in ("token_secret", "ssh_password"):
+                    widget.setEchoMode(QLineEdit.EchoMode.Password)
                 # Allow QLineEdit to expand horizontally
                 widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
                 if field_info.name == "id_name":
@@ -82,7 +85,9 @@ class NodeEditDialog(QDialog):
                 elif field_info.name == "token_name":
                     tooltip_text = "The name of the API token created in Proxmox for this user."
                 elif field_info.name == "token_secret":
-                    tooltip_text = "The secret value of the API token."
+                    tooltip_text = "The secret value of the API token (masked)."
+                elif field_info.name == "ssh_password":
+                    tooltip_text = "Password for SSH authentication (masked). Prefer key-based authentication when possible."
                 elif field_info.name == "netbox_cluster_name":
                     tooltip_text = "The name of the NetBox Cluster where VMs/LXCs from this Proxmox node will be grouped. If left empty, defaults to the Proxmox 'Node Name'."
                 elif "netbox_node_" in field_info.name: # Tooltips for node-as-device fields
@@ -138,9 +143,28 @@ class NodeEditDialog(QDialog):
             if not new_id_name:
                 QMessageBox.warning(self, "Validation Error", "Node ID Name cannot be empty.") 
                 return
+            if not re.match(r"^[A-Za-z0-9._-]+$", new_id_name):
+                QMessageBox.warning(
+                    self, "Validation Error",
+                    "Node ID Name may only contain letters, digits, dots, hyphens and underscores."
+                )
+                return
             # Only check for uniqueness if it's a new node or if the ID name has been changed (which is now disallowed for existing)
             if not self.original_id_name and new_id_name in self.existing_node_ids:
                 QMessageBox.warning(self, "Validation Error", f"Node ID Name '{new_id_name}' already exists.") 
+                return
+
+        required_fields = {
+            "host": "Host",
+            "node_name": "Node Name",
+            "user": "User",
+            "token_name": "Token Name",
+            "token_secret": "Token Secret",
+        }
+        for field_name, label in required_fields.items():
+            widget = self.fields_widgets.get(field_name)
+            if isinstance(widget, QLineEdit) and not widget.text().strip():
+                QMessageBox.warning(self, "Validation Error", f"{label} cannot be empty.")
                 return
         
         # Collect data from widgets
@@ -153,11 +177,22 @@ class NodeEditDialog(QDialog):
                 
                 # Get the type hint for the field
                 field_type_hint = ProxmoxNodeConfig.__annotations__.get(field_name)
+                hint_str = str(field_type_hint)
+
+                is_int_field = (hint_str in ("int", "Optional[int]", "typing.Optional[int]"))
+                is_optional_int = (hint_str in ("Optional[int]", "typing.Optional[int]"))
 
                 # Convert to int if the field type is int (e.g. ssh_port)
-                if (str(field_type_hint) == "typing.Optional[int]" or str(field_type_hint) == "Optional[int]" or str(field_type_hint) == "int") and text_value:
-                    try: updated_data[field_name] = int(text_value); continue
-                    except ValueError: QMessageBox.warning(self, "Validation Error", f"Invalid integer value for {field_name.replace('_', ' ').title()}: {text_value}"); return
+                if is_int_field:
+                    if text_value == "":
+                        updated_data[field_name] = None if is_optional_int else 0
+                        continue
+                    try:
+                        updated_data[field_name] = int(text_value)
+                        continue
+                    except ValueError:
+                        QMessageBox.warning(self, "Validation Error", f"Invalid integer value for {field_name.replace('_', ' ').title()}: {text_value}")
+                        return
                 
                 # Handle empty strings for optional fields
                 is_optional_str = (str(field_type_hint).startswith("typing.Optional[str]") or \
@@ -220,14 +255,14 @@ class SettingsDialog(QDialog):
         # Explicitly set how fields should grow in the form layout
         global_layout.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
 
-        self.global_widgets["netbox_url"] = QLineEdit(self.current_global_settings.netbox_url)
+        self.global_widgets["netbox_url"] = QLineEdit(self.current_global_settings.netbox_url or "")
         self.global_widgets["netbox_url"].setToolTip("The base URL of your NetBox instance (e.g., http://netbox.example.com or https://netbox.example.com:8000).")
         self.global_widgets["netbox_url"].setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         netbox_url_label = QLabel("NetBox URL:")
         netbox_url_label.setToolTip("The base URL of your NetBox instance (e.g., http://netbox.example.com or https://netbox.example.com:8000).")
         global_layout.addRow(netbox_url_label, self.global_widgets["netbox_url"])
 
-        self.global_widgets["netbox_token"] = QLineEdit(self.current_global_settings.netbox_token)
+        self.global_widgets["netbox_token"] = QLineEdit(self.current_global_settings.netbox_token or "")
         self.global_widgets["netbox_token"].setEchoMode(QLineEdit.EchoMode.Password)
         self.global_widgets["netbox_token"].setToolTip("Your NetBox API token. Ensure it has the necessary permissions to create/update/delete virtualization and DCIM objects.")
         self.global_widgets["netbox_token"].setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -235,12 +270,25 @@ class SettingsDialog(QDialog):
         netbox_token_label.setToolTip("Your NetBox API token. Ensure it has the necessary permissions to create/update/delete virtualization and DCIM objects.")
         global_layout.addRow(netbox_token_label, self.global_widgets["netbox_token"])
 
-        self.global_widgets["netbox_cluster_type_name"] = QLineEdit(self.current_global_settings.netbox_cluster_type_name)
+        self.global_widgets["netbox_cluster_type_name"] = QLineEdit(self.current_global_settings.netbox_cluster_type_name or "")
         self.global_widgets["netbox_cluster_type_name"].setToolTip("The name of the NetBox Cluster Type to use for Proxmox clusters (e.g., 'Proxmox VE', 'oVirt'). This type will be created if it doesn't exist.")
         self.global_widgets["netbox_cluster_type_name"].setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         netbox_cluster_type_label = QLabel("NetBox Default Cluster Type Name:")
         netbox_cluster_type_label.setToolTip("The name of the NetBox Cluster Type to use for Proxmox clusters (e.g., 'Proxmox VE', 'oVirt'). This type will be created if it doesn't exist.")
         global_layout.addRow(netbox_cluster_type_label, self.global_widgets["netbox_cluster_type_name"])
+
+        self.global_widgets["netbox_verify_ssl"] = QCheckBox("Verify NetBox TLS certificate")
+        self.global_widgets["netbox_verify_ssl"].setChecked(bool(self.current_global_settings.netbox_verify_ssl))
+        self.global_widgets["netbox_verify_ssl"].setToolTip(
+            "Keep enabled for valid HTTPS certificates. Disable only for self-signed NetBox instances (less secure)."
+        )
+        global_layout.addRow(QLabel("NetBox TLS:"), self.global_widgets["netbox_verify_ssl"])
+
+        self.global_widgets["log_level"] = QComboBox()
+        self.global_widgets["log_level"].addItems(["DEBUG", "INFO", "WARNING", "ERROR"])
+        self.global_widgets["log_level"].setCurrentText((self.current_global_settings.log_level or "INFO").upper())
+        self.global_widgets["log_level"].setToolTip("Minimum level of log messages displayed in the application log.")
+        global_layout.addRow(QLabel("Log Level:"), self.global_widgets["log_level"])
 
         self.tab_widget.addTab(self.global_tab, "Global Settings")
 
@@ -337,6 +385,8 @@ class SettingsDialog(QDialog):
         self.current_global_settings.netbox_url = self.global_widgets["netbox_url"].text()
         self.current_global_settings.netbox_token = self.global_widgets["netbox_token"].text()
         self.current_global_settings.netbox_cluster_type_name = self.global_widgets["netbox_cluster_type_name"].text()
+        self.current_global_settings.netbox_verify_ssl = self.global_widgets["netbox_verify_ssl"].isChecked()
+        self.current_global_settings.log_level = self.global_widgets["log_level"].currentText()
         self.accept()
 
     def get_settings(self) -> Tuple[GlobalSettings, List[ProxmoxNodeConfig]]:

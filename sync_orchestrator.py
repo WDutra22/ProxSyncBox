@@ -1,8 +1,8 @@
 import logging
+import re
 from datetime import datetime, timezone
 from typing import List, Dict, Any, Optional, Set, Union, Tuple
 import ipaddress  # For IP address and network manipulation
-from collections import Counter # Import Counter for potential future use or debugging
 import pynetbox
 
 from utils import (
@@ -20,6 +20,71 @@ from netbox_handler import (
 from config_models import GlobalSettings, ProxmoxNodeConfig # Import models for type hinting # type: ignore
 
 logger = logging.getLogger(__name__)
+
+
+def _custom_fields_subset_changed(
+    current_cf: Optional[Dict[str, Any]],
+    desired_cf: Optional[Dict[str, Any]],
+    ignore: Tuple[str, ...] = (),
+) -> bool:
+    """Returns True when any desired custom field differs from the current value."""
+    if not desired_cf:
+        return False
+    current_cf = current_cf or {}
+    for key, value in desired_cf.items():
+        if key in ignore:
+            continue
+        if current_cf.get(key) != value:
+            return True
+    return False
+
+
+def _get_vmid_from_nb_vm(nb_vm: Any) -> Optional[int]:
+    """Extracts the vmid custom field from a NetBox VM record."""
+    raw = (getattr(nb_vm, "custom_fields", None) or {}).get("vmid")
+    if isinstance(raw, (int, float)):
+        return int(raw)
+    if isinstance(raw, str) and raw.isdigit():
+        return int(raw)
+    return None
+
+
+def _base_vm_name(netbox_name: str, vmid: Optional[int]) -> str:
+    """Strips a deterministic ' (vmid)' suffix previously added by this tool."""
+    if vmid is not None:
+        return netbox_name.removesuffix(f" ({vmid})").strip()
+    return netbox_name
+
+
+def _netbox_device_role_field(nb: pynetbox.api) -> str:
+    """
+    NetBox 4.2 renamed Device.device_role to Device.role. Detect the server
+    version and return the correct API field name, falling back to the modern
+    name when the version cannot be determined.
+    """
+    cached = getattr(nb, "_proxsync_device_role_field", None)
+    if cached:
+        return cached
+
+    field_name = "role"
+    try:
+        status = nb.status()
+        version_str = (
+            status.get("netbox-version")
+            or status.get("netbox_version")
+            or ""
+        )
+        match = re.match(r"(\d+)\.(\d+)", str(version_str))
+        if match and (int(match.group(1)), int(match.group(2))) < (4, 2):
+            field_name = "device_role"
+    except Exception as e:
+        logger.debug(f"Could not determine NetBox version, assuming 'role' field: {e}")
+
+    try:
+        setattr(nb, "_proxsync_device_role_field", field_name)
+    except Exception:
+        pass
+    return field_name
 
 def sync_vm_virtual_disks(
     nb: pynetbox.api,
@@ -108,25 +173,104 @@ def sync_vm_virtual_disks(
         try: orphaned_nb_disk_obj.delete()
         except pynetbox.core.query.RequestError as e: logger.error(f"VM {vm_name_log}: Error deleting orphaned disk '{orphaned_disk_name}': {e.error if hasattr(e, 'error') else e}")
 
+def _normalize_ip_cidr(value: Optional[str]) -> Optional[str]:
+    if not value:
+        return None
+    try:
+        return str(ipaddress.ip_interface(value))
+    except ValueError:
+        return None
+
+
+def _cleanup_stale_vm_interface_ips(
+    nb: pynetbox.api,
+    nb_iface_obj: Any,
+    interface_label: str,
+    desired_cidrs: List[Optional[str]],
+):
+    """
+    Removes IPAddress objects assigned to a VM interface that are no longer
+    reported by Proxmox. The cleanup is skipped when there is no reliable
+    desired set, to avoid deleting addresses during transient agent failures.
+    """
+    desired: Set[str] = set()
+    for value in desired_cidrs:
+        normalized = _normalize_ip_cidr(value)
+        if normalized:
+            desired.add(normalized)
+    if not desired:
+        return
+
+    try:
+        assigned_ips = list(
+            nb.ipam.ip_addresses.filter(
+                assigned_object_type=NETBOX_OBJECT_TYPE_VMINTERFACE,
+                assigned_object_id=nb_iface_obj.id,
+            )
+        )
+    except pynetbox.core.query.RequestError as e:
+        logger.error(
+            f"{interface_label}: Error fetching assigned IPs for cleanup: "
+            f"{e.error if hasattr(e, 'error') else e}"
+        )
+        return
+
+    for ip_obj in assigned_ips:
+        normalized = _normalize_ip_cidr(getattr(ip_obj, "address", None))
+        if normalized is None or normalized in desired:
+            continue
+        logger.info(
+            f"{interface_label}: Removing stale IP '{ip_obj.address}' "
+            f"(ID: {ip_obj.id}) no longer reported by Proxmox."
+        )
+        try:
+            ip_obj.delete()
+        except pynetbox.core.query.RequestError as e:
+            logger.error(
+                f"{interface_label}: Error deleting stale IP {ip_obj.address}: "
+                f"{e.error if hasattr(e, 'error') else e}"
+            )
+
+
 def sync_vm_interfaces(
     nb: pynetbox.api,
     netbox_vm_obj: Any, # pynetbox.core.response.Record
-    proxmox_ifaces_data: List[Dict[str, Any]]
+    proxmox_ifaces_data: List[Dict[str, Any]],
+    netbox_site_id: Optional[int] = None,
 ):
     """
     Synchronizes network interfaces of a NetBox VM with data from Proxmox. # type: ignore
-    Creates, updates interfaces, assigns MACs, VLANs, and IP addresses.
+    Creates, updates, and removes interfaces, assigns MACs, VLANs, and IP addresses.
 
     Args:
         nb: The pynetbox API client.
         netbox_vm_obj: The NetBox VM record object.
         proxmox_ifaces_data: A list of dictionaries, each representing a network interface from Proxmox.
+        netbox_site_id: Optional site ID used to scope VLAN lookup/creation.
     """
     if not nb or not netbox_vm_obj: return
-    logger.info(f"Synchronizing interfaces for VM: {netbox_vm_obj.name}")
+    vm_name = netbox_vm_obj.name
+    logger.info(f"Synchronizing interfaces for VM: {vm_name}")
+
+    try:
+        existing_nb_ifaces = list(
+            nb.virtualization.interfaces.filter(virtual_machine_id=netbox_vm_obj.id)
+        )
+    except pynetbox.core.query.RequestError as e:
+        logger.error(
+            f"VM {vm_name}: Error fetching existing interfaces from NetBox: "
+            f"{e.error if hasattr(e, 'error') else e}"
+        )
+        return
+
+    existing_ifaces_by_name = {iface.name: iface for iface in existing_nb_ifaces}
+    processed_iface_names: Set[str] = set()
 
     for p_iface_data in proxmox_ifaces_data: # Iterate through Proxmox VM interfaces
-        p_name = p_iface_data.get("name", "net_unnamed")
+        p_name = p_iface_data.get("name") or "net_unnamed"
+        # Mark the name as seen even when it cannot be synced (e.g. missing MAC),
+        # so a temporary parsing issue never deletes a valid NetBox interface.
+        processed_iface_names.add(p_name)
         p_mac = p_iface_data.get("mac_address")
         p_ip_cidr = p_iface_data.get("ip_cidr")
         p_bridge = p_iface_data.get("bridge")
@@ -134,51 +278,40 @@ def sync_vm_interfaces(
         p_vlan_tag = p_iface_data.get("vlan_tag")
 
         if not p_mac:
-            logger.warning(f"VM {netbox_vm_obj.name}, Interface '{p_name}': Skipping interface (no MAC address found in Proxmox data).")
+            logger.warning(f"VM {vm_name}, Interface '{p_name}': Skipping interface (no MAC address found in Proxmox data).")
             continue
-        
+
         # Prepare custom fields for the interface
         interface_custom_fields = {}
         # These custom field names ('bridge', 'interface_model') must exist in your NetBox setup.
         if p_bridge: interface_custom_fields["bridge"] = p_bridge
         if p_model: interface_custom_fields["interface_model"] = p_model
-        
-        netbox_vlan_id: Optional[int] = None
-        nb_iface_obj: Optional[pynetbox.core.response.Record] = None
-        mac_object_for_primary_link: Optional[pynetbox.core.response.Record] = None # Initialize
 
+        nb_iface_obj: Optional[pynetbox.core.response.Record] = existing_ifaces_by_name.get(p_name)
+        mac_object_for_primary_link: Optional[pynetbox.core.response.Record] = None
+        mac_lookup_failed = False
 
-        # Step 2: Try to find an existing NetBox interface by name for the current VM.
-        # (Finding by MAC string on interface directly is less reliable than using MACAddress objects)
-        existing_by_name = list(nb.virtualization.interfaces.filter(virtual_machine_id=netbox_vm_obj.id, name=p_name))
-        if existing_by_name: # Corrected condition to use existing_by_name
-            nb_iface_obj = existing_by_name[0]
-            logger.info(f"VM {netbox_vm_obj.name}: Interface found by name '{p_name}': (ID: {nb_iface_obj.id})")
+        if nb_iface_obj: # Interface found by name for the current VM
+            logger.info(f"VM {vm_name}: Interface found by name '{p_name}': (ID: {nb_iface_obj.id})")
 
-            if p_mac: # Only if Proxmox provides a MAC
-                mac_object_for_primary_link = get_or_create_and_assign_netbox_mac_address(
-                    nb, p_mac,
-                    assign_to_interface_id=nb_iface_obj.id, # Pass existing interface ID
-                    assigned_object_type=NETBOX_OBJECT_TYPE_VMINTERFACE
-                )
-                if not mac_object_for_primary_link:
-                    logger.error(f"VM {netbox_vm_obj.name}, Interface '{p_name}': Failed to get/create MACAddress object for {p_mac} for existing interface. MAC will not be updated/linked.")
-            else: # Proxmox does not provide a MAC for this interface
-                mac_object_for_primary_link = None
-                logger.warning(f"VM {netbox_vm_obj.name}, Interface '{p_name}': No MAC address from Proxmox. Will attempt to clear primary_mac_address if set.")
+            mac_object_for_primary_link = get_or_create_and_assign_netbox_mac_address(
+                nb, p_mac,
+                assign_to_interface_id=nb_iface_obj.id,
+                assigned_object_type=NETBOX_OBJECT_TYPE_VMINTERFACE
+            )
+            if not mac_object_for_primary_link:
+                mac_lookup_failed = True
+                logger.error(f"VM {vm_name}, Interface '{p_name}': Failed to get/create MACAddress object for {p_mac}. Existing primary MAC will be preserved.")
 
-            # Prepare payload for potential update
             iface_update_payload = {}
-            if nb_iface_obj.name != p_name: iface_update_payload["name"] = p_name
-            if not nb_iface_obj.enabled: iface_update_payload["enabled"] = True # Assuming we want synced interfaces to be enabled
-            
-            current_cf = nb_iface_obj.custom_fields or {}
-            if interface_custom_fields != current_cf:
-                 iface_update_payload["custom_fields"] = interface_custom_fields
-            
+            if not nb_iface_obj.enabled: iface_update_payload["enabled"] = True
+
+            if _custom_fields_subset_changed(nb_iface_obj.custom_fields, interface_custom_fields):
+                iface_update_payload["custom_fields"] = interface_custom_fields
+
             vlan_payload_for_iface_update = {}
             if p_vlan_tag:
-                netbox_vlan_id = get_or_create_netbox_vlan(nb, p_vlan_tag)
+                netbox_vlan_id = get_or_create_netbox_vlan(nb, p_vlan_tag, site_id=netbox_site_id)
                 if netbox_vlan_id:
                     current_mode_val = getattr(nb_iface_obj.mode, 'value', None) if nb_iface_obj.mode else None
                     current_untagged_vlan_id = getattr(nb_iface_obj.untagged_vlan, 'id', None) if nb_iface_obj.untagged_vlan else None
@@ -190,23 +323,22 @@ def sync_vm_interfaces(
             if vlan_payload_for_iface_update:
                 iface_update_payload.update(vlan_payload_for_iface_update)
 
-            # Ensure the correct MACAddress object is linked as primary
-            current_primary_mac_id = getattr(nb_iface_obj.primary_mac_address, 'id', None) if nb_iface_obj.primary_mac_address else None
-            desired_primary_mac_id = mac_object_for_primary_link.id if mac_object_for_primary_link else None
-            if current_primary_mac_id != desired_primary_mac_id:
-                iface_update_payload["primary_mac_address"] = desired_primary_mac_id
-            
+            # Never clear an existing primary MAC because of a failed lookup.
+            if not mac_lookup_failed:
+                current_primary_mac_id = getattr(nb_iface_obj.primary_mac_address, 'id', None) if nb_iface_obj.primary_mac_address else None
+                desired_primary_mac_id = mac_object_for_primary_link.id if mac_object_for_primary_link else None
+                if current_primary_mac_id != desired_primary_mac_id:
+                    iface_update_payload["primary_mac_address"] = desired_primary_mac_id
+
             if iface_update_payload:
-                logger.info(f"VM {netbox_vm_obj.name}: Updating interface '{p_name}' (ID: {nb_iface_obj.id}). Payload: {iface_update_payload}")
+                logger.info(f"VM {vm_name}: Updating interface '{p_name}' (ID: {nb_iface_obj.id}). Payload: {iface_update_payload}")
                 try: nb_iface_obj.update(iface_update_payload)
-                except pynetbox.core.query.RequestError as e: logger.error(f"VM {netbox_vm_obj.name}: Error updating interface ID {nb_iface_obj.id}: {e.error if hasattr(e, 'error') else e}")
+                except pynetbox.core.query.RequestError as e: logger.error(f"VM {vm_name}: Error updating interface ID {nb_iface_obj.id}: {e.error if hasattr(e, 'error') else e}")
             else:
-                logger.debug(f"VM {netbox_vm_obj.name}: Interface '{p_name}' (ID: {nb_iface_obj.id}) no changes needed for main fields. Verifying primary MAC link.")
-                # The primary_mac_address link is handled by the main iface_update_payload now.
+                logger.debug(f"VM {vm_name}: Interface '{p_name}' (ID: {nb_iface_obj.id}) no changes needed.")
         else: # Interface not found by name, create a new one.
-            logger.info(f"VM {netbox_vm_obj.name}: Creating new interface '{p_name}' (MAC: {p_mac})")
-            
-            # Prepare payload for new interface creation WITHOUT primary_mac_address initially
+            logger.info(f"VM {vm_name}: Creating new interface '{p_name}' (MAC: {p_mac})")
+
             create_payload = {
                 "virtual_machine": netbox_vm_obj.id, "name": p_name,
                 "enabled": True,
@@ -215,7 +347,7 @@ def sync_vm_interfaces(
             }
             vlan_payload_for_iface_create = {}
             if p_vlan_tag:
-                netbox_vlan_id = get_or_create_netbox_vlan(nb, p_vlan_tag)
+                netbox_vlan_id = get_or_create_netbox_vlan(nb, p_vlan_tag, site_id=netbox_site_id)
                 if netbox_vlan_id: vlan_payload_for_iface_create = {"mode": "access", "untagged_vlan": netbox_vlan_id}
             if vlan_payload_for_iface_create:
                 create_payload.update(vlan_payload_for_iface_create)
@@ -224,60 +356,89 @@ def sync_vm_interfaces(
             create_payload = {k:v for k,v in create_payload.items() if v is not None}
             try:
                 nb_iface_obj = nb.virtualization.interfaces.create(**create_payload)
-                if nb_iface_obj and p_mac: # If interface created and we have a MAC
-                    logger.info(f"VM {netbox_vm_obj.name}, Interface '{p_name}' (ID: {nb_iface_obj.id}) created. Now processing MAC {p_mac}.")
-                    # Now, get/create and assign the MACAddress object to this newly created interface
+                if nb_iface_obj:
+                    existing_ifaces_by_name[p_name] = nb_iface_obj
+                    logger.info(f"VM {vm_name}, Interface '{p_name}' (ID: {nb_iface_obj.id}) created. Now processing MAC {p_mac}.")
                     mac_object_for_primary_link = get_or_create_and_assign_netbox_mac_address(
                         nb, p_mac,
-                        assign_to_interface_id=nb_iface_obj.id, # Pass the new interface ID
+                        assign_to_interface_id=nb_iface_obj.id,
                         assigned_object_type=NETBOX_OBJECT_TYPE_VMINTERFACE
                     )
                     if mac_object_for_primary_link:
-                        # Now link this MAC object to the interface's primary_mac_address field
-                        logger.info(f"VM {netbox_vm_obj.name}, Interface '{p_name}': Linking MAC object ID {mac_object_for_primary_link.id} as primary_mac_address.")
+                        logger.info(f"VM {vm_name}, Interface '{p_name}': Linking MAC object ID {mac_object_for_primary_link.id} as primary_mac_address.")
                         try:
                             nb_iface_obj.update({"primary_mac_address": mac_object_for_primary_link.id})
                         except pynetbox.core.query.RequestError as e_link_mac:
-                            logger.error(f"VM {netbox_vm_obj.name}: Error linking primary MAC for interface '{p_name}': {e_link_mac.error if hasattr(e_link_mac, 'error') else e_link_mac}")
+                            logger.error(f"VM {vm_name}: Error linking primary MAC for interface '{p_name}': {e_link_mac.error if hasattr(e_link_mac, 'error') else e_link_mac}")
                     else:
-                        logger.warning(f"VM {netbox_vm_obj.name}, Interface '{p_name}': Could not get/create/assign MAC object for {p_mac} after interface creation.")
-                elif not nb_iface_obj:
-                    logger.error(f"VM {netbox_vm_obj.name}: Failed to create interface '{p_name}', pynetbox object not returned.")
+                        logger.warning(f"VM {vm_name}, Interface '{p_name}': Could not get/create/assign MAC object for {p_mac} after interface creation.")
+                else:
+                    logger.error(f"VM {vm_name}: Failed to create interface '{p_name}', pynetbox object not returned.")
                     continue # Skip IP assignment if interface creation failed
 
             except pynetbox.core.query.RequestError as e: # Error during interface creation
-                logger.error(f"VM {netbox_vm_obj.name}: Error creating interface '{p_name}' (MAC: {p_mac}): {e.error if hasattr(e, 'error') else e}")
+                logger.error(f"VM {vm_name}: Error creating interface '{p_name}' (MAC: {p_mac}): {e.error if hasattr(e, 'error') else e}")
                 continue # Skip IP assignment if interface creation failed
 
         # Step 3: Assign IP address to the interface (whether it was found or newly created).
-        if nb_iface_obj and p_ip_cidr:
-            logger.info(f"Processing IP '{p_ip_cidr}' for interface '{nb_iface_obj.name}' (ID: {nb_iface_obj.id})")
+        ip_cidr_for_netbox = _normalize_ip_cidr(p_ip_cidr)
+        if nb_iface_obj and ip_cidr_for_netbox:
+            logger.info(f"Processing IP '{ip_cidr_for_netbox}' for interface '{nb_iface_obj.name}' (ID: {nb_iface_obj.id})")
             try:
-                ip_address_obj = nb.ipam.ip_addresses.get(address=p_ip_cidr)
+                ip_address_obj = nb.ipam.ip_addresses.get(address=ip_cidr_for_netbox)
                 if ip_address_obj:
-                    # IP exists, check if it needs to be reassigned to this interface
                     if ip_address_obj.assigned_object_id != nb_iface_obj.id or \
                        ip_address_obj.assigned_object_type != NETBOX_OBJECT_TYPE_VMINTERFACE:
-                        logger.info(f"IP address {p_ip_cidr} (ID: {ip_address_obj.id}) exists, reassigning to interface {nb_iface_obj.name}.")
+                        logger.info(f"IP address {ip_cidr_for_netbox} (ID: {ip_address_obj.id}) exists, reassigning to interface {nb_iface_obj.name}.")
                         ip_address_obj.update({
                             "assigned_object_type": NETBOX_OBJECT_TYPE_VMINTERFACE,
                             "assigned_object_id": nb_iface_obj.id,
                             "status": NETBOX_IPADDRESS_STATUS_ACTIVE
                         })
                     else:
-                        logger.debug(f"IP address {p_ip_cidr} already assigned correctly to interface {nb_iface_obj.name}.")
+                        logger.debug(f"IP address {ip_cidr_for_netbox} already assigned correctly to interface {nb_iface_obj.name}.")
                 else:
-                    # IP does not exist, create it and assign it
-                    logger.info(f"Creating and assigning IP address {p_ip_cidr} to interface {nb_iface_obj.name}.")
+                    logger.info(f"Creating and assigning IP address {ip_cidr_for_netbox} to interface {nb_iface_obj.name}.")
                     nb.ipam.ip_addresses.create(
-                        address=p_ip_cidr, status=NETBOX_IPADDRESS_STATUS_ACTIVE,
+                        address=ip_cidr_for_netbox, status=NETBOX_IPADDRESS_STATUS_ACTIVE,
                         assigned_object_type=NETBOX_OBJECT_TYPE_VMINTERFACE,
                         assigned_object_id=nb_iface_obj.id
                     )
-            except pynetbox.core.query.RequestError as e: 
-                logger.error(f"VM {netbox_vm_obj.name}, Interface {nb_iface_obj.name}: NetBox API error processing IP {p_ip_cidr}: {e.error if hasattr(e, 'error') else e}")
-            except Exception as e: 
-                logger.error(f"Unexpected error processing IP {p_ip_cidr} for interface {nb_iface_obj.name}: {e}", exc_info=True)
+            except pynetbox.core.query.RequestError as e:
+                logger.error(f"VM {vm_name}, Interface {nb_iface_obj.name}: NetBox API error processing IP {ip_cidr_for_netbox}: {e.error if hasattr(e, 'error') else e}")
+            except Exception as e:
+                logger.error(f"Unexpected error processing IP {ip_cidr_for_netbox} for interface {nb_iface_obj.name}: {e}", exc_info=True)
+
+        # Remove IPs previously assigned to this interface that Proxmox no longer reports.
+        if nb_iface_obj:
+            agent_ips = [
+                ip_info.get("address")
+                for ip_info in p_iface_data.get("agent_ips", [])
+                if ip_info.get("address")
+            ]
+            _cleanup_stale_vm_interface_ips(
+                nb, nb_iface_obj,
+                f"VM {vm_name}, Interface '{nb_iface_obj.name}'",
+                [p_ip_cidr, *agent_ips],
+            )
+
+    # Delete Proxmox-managed interfaces that no longer exist in Proxmox.
+    # Interfaces that do not follow the Proxmox 'netX' naming convention are
+    # treated as manually managed and preserved.
+    for iface_name, nb_iface_obj in existing_ifaces_by_name.items():
+        if iface_name in processed_iface_names:
+            continue
+        if not re.match(r"^net\d+$", iface_name):
+            logger.info(
+                f"VM {vm_name}: Preserving interface '{iface_name}' (ID: {nb_iface_obj.id}) "
+                "because it does not look like a Proxmox 'netX' interface."
+            )
+            continue
+        logger.info(f"VM {vm_name}: Deleting orphaned interface '{iface_name}' (ID: {nb_iface_obj.id}) from NetBox.")
+        try:
+            nb_iface_obj.delete()
+        except pynetbox.core.query.RequestError as e:
+            logger.error(f"VM {vm_name}: Error deleting orphaned interface '{iface_name}': {e.error if hasattr(e, 'error') else e}")
 
 def sync_to_netbox(
     nb: pynetbox.api,
@@ -301,9 +462,8 @@ def sync_to_netbox(
 
     netbox_cluster = get_or_create_cluster(nb, netbox_cluster_name_for_sync, global_settings.netbox_cluster_type_name) # Pass name directly
 
-    # Build a map of existing NetBox VMs in the target cluster (or globally if no cluster) by name and vmid
-    # existing_nb_vms_in_scope_by_name_and_vmid: {netbox_name: {netbox_vmid_cf: nb_vm_obj}}
-    existing_nb_vms_in_scope_by_name_and_vmid: Dict[str, Dict[Optional[int], Any]] = {} # {name: {vmid: nb_vm_obj}}
+    # Build a map of existing NetBox VMs in the target cluster (or globally if no cluster)
+    # keyed by their vmid custom field, which is the stable identity for sync.
     existing_netbox_vms_by_vmid_cf_in_scope: Dict[int, Any] = {} # {netbox_vmid_cf: nb_vm_obj}
 
     for nb_vm in existing_netbox_vms.values():
@@ -313,23 +473,11 @@ def sync_to_netbox(
             if hasattr(nb_vm, 'cluster') and nb_vm.cluster and nb_vm.cluster.id == netbox_cluster.id:
                  is_in_scope = True
         else:
-            # If no target cluster is defined for sync, all existing VMs are in scope for global uniqueness check
+            # If no target cluster is defined for sync, all existing VMs are in scope
             is_in_scope = True
 
         if is_in_scope:
-            nb_vm_name = nb_vm.name
-            # Get vmid from custom fields, handle potential None or missing field
-            nb_vm_vmid_cf = nb_vm.custom_fields.get("vmid")
-            nb_vm_vmid: Optional[int] = None
-            if isinstance(nb_vm_vmid_cf, (int, float)):
-                 nb_vm_vmid = int(nb_vm_vmid_cf)
-            elif isinstance(nb_vm_vmid_cf, str) and nb_vm_vmid_cf.isdigit():
-                 nb_vm_vmid = int(nb_vm_vmid_cf)
-
-            if nb_vm_name not in existing_nb_vms_in_scope_by_name_and_vmid:
-                existing_nb_vms_in_scope_by_name_and_vmid[nb_vm_name] = {}
-            # This line is crucial to actually store the VM object by its vmid for conflict checking
-            existing_nb_vms_in_scope_by_name_and_vmid[nb_vm_name][nb_vm_vmid] = nb_vm # type: ignore
+            nb_vm_vmid = _get_vmid_from_nb_vm(nb_vm)
 
             if nb_vm_vmid is not None:
                 if nb_vm_vmid in existing_netbox_vms_by_vmid_cf_in_scope:
@@ -340,10 +488,52 @@ def sync_to_netbox(
                         "Using the last one encountered for VMID-based matching for this vmid.")
                 existing_netbox_vms_by_vmid_cf_in_scope[nb_vm_vmid] = nb_vm
     cluster_id = netbox_cluster.id if netbox_cluster else None
+    cluster_site_id = getattr(getattr(netbox_cluster, "site", None), "id", None)
     if not cluster_id:
         logger.error(f"Cluster '{netbox_cluster_name_for_sync}' (type: {global_settings.netbox_cluster_type_name}) not obtained/created. VMs will not be associated with a cluster.")
-        # Depending on requirements, you might want to stop here or allow VMs to be created without a cluster.
-        # For this implementation, we proceed but VMs won't be linked to a cluster.
+
+    # Compute deterministic target names once, before touching NetBox. When
+    # several VMs share a base name, *all* of them use the ' (vmid)' suffix, so
+    # names no longer flip back and forth between sync runs.
+    proxmox_base_by_vmid: Dict[int, str] = {}
+    vmids_by_base_name: Dict[str, Set[int]] = {}
+    for nb_vm in existing_netbox_vms_by_vmid_cf_in_scope.values():
+        nb_vmid = _get_vmid_from_nb_vm(nb_vm)
+        if nb_vmid is None:
+            continue
+        base = _base_vm_name(nb_vm.name, nb_vmid)
+        vmids_by_base_name.setdefault(base, set()).add(nb_vmid)
+    for vm_data in vm_data_list:
+        base = vm_data["name"]
+        vmid = int(vm_data["vmid"])
+        proxmox_base_by_vmid[vmid] = base
+        vmids_by_base_name.setdefault(base, set()).add(vmid)
+
+    desired_name_by_vmid: Dict[int, str] = {}
+    for vmid, base in proxmox_base_by_vmid.items():
+        if len(vmids_by_base_name.get(base, {vmid})) > 1:
+            desired_name_by_vmid[vmid] = f"{base} ({vmid})"
+        else:
+            desired_name_by_vmid[vmid] = base
+
+    # Rename existing NetBox VMs for the selected Proxmox VMs before creating or
+    # updating anything, avoiding temporary name collisions.
+    for vmid, desired_name in desired_name_by_vmid.items():
+        nb_vm = existing_netbox_vms_by_vmid_cf_in_scope.get(vmid)
+        if not nb_vm or nb_vm.name == desired_name:
+            continue
+        logger.info(f"Renaming NetBox VM '{nb_vm.name}' (ID: {nb_vm.id}, VMID {vmid}) to '{desired_name}'.")
+        try:
+            if nb_vm.update({"name": desired_name}):
+                old_name = nb_vm.name
+                nb_vm.name = desired_name
+                if existing_netbox_vms.get(old_name) is nb_vm:
+                    del existing_netbox_vms[old_name]
+                existing_netbox_vms[desired_name] = nb_vm
+            else:
+                logger.error(f"Failed to rename NetBox VM ID {nb_vm.id} to '{desired_name}' (update returned False).")
+        except pynetbox.core.query.RequestError as e_rename:
+            logger.error(f"Error renaming NetBox VM ID {nb_vm.id} to '{desired_name}': {e_rename.error if hasattr(e_rename, 'error') else e_rename}")
 
     # --- Initialize counters for sync summary ---
     total_processed_vms = 0
@@ -360,62 +550,8 @@ def sync_to_netbox(
         netbox_vm_to_update = existing_netbox_vms_by_vmid_cf_in_scope.get(proxmox_vmid)
         operation_is_update = bool(netbox_vm_to_update)
 
-        # final_target_name_for_netbox_payload is the name that will be used in the NetBox create/update payload.
-        # It starts as the current Proxmox name.
-        final_target_name_for_netbox_payload = proxmox_name
-
-        # Check if the Proxmox name (proxmox_name) is already used in NetBox by a *different* VMID.
-        is_proxmox_name_taken_by_other_vmid = False
-        if proxmox_name in existing_nb_vms_in_scope_by_name_and_vmid:
-            for nb_vmid_key_conflict, _ in existing_nb_vms_in_scope_by_name_and_vmid[proxmox_name].items():
-                if nb_vmid_key_conflict != proxmox_vmid: # Name is taken by a VM with a different vmid (or no vmid)
-                    is_proxmox_name_taken_by_other_vmid = True
-                    break
-        
-        if is_proxmox_name_taken_by_other_vmid:
-            # The current Proxmox VM must use an appended name in NetBox.
-            final_target_name_for_netbox_payload = f"{proxmox_name} ({proxmox_vmid})"
-            logger.info(f"Proxmox VM '{proxmox_name}' (vmid {proxmox_vmid}): Will use name '{final_target_name_for_netbox_payload}' in NetBox because base name '{proxmox_name}' is used by another VM.")
-
-            # Now, rename the *other* NetBox VMs that are currently using the simple 'proxmox_name'.
-            if proxmox_name in existing_nb_vms_in_scope_by_name_and_vmid:
-                vms_to_rename_in_netbox = []
-                for other_vmid_cf, conflicting_nb_vm_object_loop in existing_nb_vms_in_scope_by_name_and_vmid[proxmox_name].items():
-                    # Condition: other VM's vmid_cf is different AND its current NetBox name is the simple proxmox_name
-                    if other_vmid_cf != proxmox_vmid and conflicting_nb_vm_object_loop.name == proxmox_name:
-                        vms_to_rename_in_netbox.append(conflicting_nb_vm_object_loop)
-                
-                for conflicting_nb_vm_object in vms_to_rename_in_netbox:
-                    other_nb_vmid_val = conflicting_nb_vm_object.custom_fields.get('vmid')
-                    if other_nb_vmid_val is None:
-                        logger.warning(f"Skipping rename for existing NetBox VM '{conflicting_nb_vm_object.name}' (ID: {conflicting_nb_vm_object.id}) as its VMID custom field is missing.")
-                        continue
-
-                    new_name_for_other_vm = f"{proxmox_name} ({other_nb_vmid_val})"
-                    logger.info(f"Renaming conflicting NetBox VM '{conflicting_nb_vm_object.name}' (ID: {conflicting_nb_vm_object.id}, VMID CF: {other_nb_vmid_val}) to '{new_name_for_other_vm}'.")
-                    try:
-                        if conflicting_nb_vm_object.update({"name": new_name_for_other_vm}):
-                            # Update local caches to reflect the rename
-                            old_name_of_conflicting_vm = conflicting_nb_vm_object.name # Should be proxmox_name
-                            conflicting_nb_vm_object.name = new_name_for_other_vm # Update in-memory object
-
-                            if old_name_of_conflicting_vm in existing_netbox_vms and existing_netbox_vms[old_name_of_conflicting_vm].id == conflicting_nb_vm_object.id:
-                                del existing_netbox_vms[old_name_of_conflicting_vm]
-                            existing_netbox_vms[new_name_for_other_vm] = conflicting_nb_vm_object
-
-                            if old_name_of_conflicting_vm in existing_nb_vms_in_scope_by_name_and_vmid and other_nb_vmid_val in existing_nb_vms_in_scope_by_name_and_vmid[old_name_of_conflicting_vm]:
-                                del existing_nb_vms_in_scope_by_name_and_vmid[old_name_of_conflicting_vm][other_nb_vmid_val]
-                                if not existing_nb_vms_in_scope_by_name_and_vmid[old_name_of_conflicting_vm]:
-                                    del existing_nb_vms_in_scope_by_name_and_vmid[old_name_of_conflicting_vm]
-                            if new_name_for_other_vm not in existing_nb_vms_in_scope_by_name_and_vmid:
-                                existing_nb_vms_in_scope_by_name_and_vmid[new_name_for_other_vm] = {}
-                            existing_nb_vms_in_scope_by_name_and_vmid[new_name_for_other_vm][other_nb_vmid_val] = conflicting_nb_vm_object
-                        else:
-                            logger.error(f"Failed to rename conflicting NetBox VM '{conflicting_nb_vm_object.name}' (ID: {conflicting_nb_vm_object.id}) via API (update returned False).")
-                    except pynetbox.core.query.RequestError as e_rename:
-                        logger.error(f"Error renaming conflicting NetBox VM '{conflicting_nb_vm_object.name}' (ID: {conflicting_nb_vm_object.id}): {e_rename.error if hasattr(e_rename, 'error') else e_rename}")
-        else:
-            logger.debug(f"Proxmox VM '{proxmox_name}' (vmid {proxmox_vmid}): Base name '{proxmox_name}' is not taken by other VMs, or this is the only VM with this name. Target NetBox name will be '{final_target_name_for_netbox_payload}'.")
+        # Deterministic target name computed above.
+        final_target_name_for_netbox_payload = desired_name_by_vmid.get(proxmox_vmid, proxmox_name)
 
         # Convert memory from bytes (Proxmox) to MB (NetBox)
         ram_mb: Optional[int] = int(vm_data["maxmem"] // BYTES_IN_MB) if vm_data.get("maxmem") else None
@@ -541,33 +677,32 @@ def sync_to_netbox(
 
             has_changes = False
 
-            # Check if the NetBox VM is marked as "Deleted" and should be "Deployed"
-            current_nb_vm_status_cf = netbox_vm_to_update.custom_fields.get("vm_status")
-            # The payload_for_netbox_vm is already prepared with the desired state, including "Deployed"
-            desired_vm_status_cf = payload_for_netbox_vm.get("custom_fields", {}).get("vm_status")
-            if current_nb_vm_status_cf == "Deleted" and desired_vm_status_cf == "Deployed":
-                logger.info(f"VM {final_target_name_for_netbox_payload} (NetBox ID: {netbox_vm_to_update.id}): Correcting status from 'Deleted' to 'Deployed' in NetBox.")
-                has_changes = True # Ensure an update is triggered for this specific correction
-
-            # Basic change detection to see if an update is needed.
-            # If not already flagged for update by the status correction, perform general change detection.
-            # Only perform general check if 'has_changes' is not already True from status correction
-            if not has_changes: # Check if status correction already flagged changes
-                 current_serialized = netbox_vm_to_update.serialize()
-                 # Compare relevant fields from the payload with the serialized NetBox object
-                 for key, new_value in payload_for_netbox_vm.items():
-                     current_value = current_serialized.get(key)
-                     if key == "tags":
-                         current_tag_ids = {t['id'] for t in (current_value or [])}
-                         new_tag_ids = {t['id'] for t in (new_value or [])}
-                         if current_tag_ids != new_tag_ids: has_changes = True; break
-                     elif key in ["cluster", "platform"] and isinstance(current_value, dict):
-                         # For linked objects, compare IDs
-                         if current_value.get('id') != new_value: has_changes = True; break
-                     elif key == "custom_fields":
-                         if current_value != new_value : has_changes = True; break # Direct dictionary comparison
-                     elif str(current_value) != str(new_value): # General comparison (handles None vs "")
-                         has_changes = True; break
+            # Compare relevant fields from the payload with the serialized NetBox
+            # object. vm_last_sync is ignored so an unchanged VM is not rewritten
+            # on every sync run; it is still sent when an actual change exists.
+            current_serialized = netbox_vm_to_update.serialize()
+            for key, new_value in payload_for_netbox_vm.items():
+                current_value = current_serialized.get(key)
+                if key == "tags":
+                    current_tag_ids = {t['id'] for t in (current_value or [])}
+                    new_tag_ids = {t['id'] for t in (new_value or [])}
+                    if current_tag_ids != new_tag_ids:
+                        has_changes = True
+                        break
+                elif key in ["cluster", "platform"] and isinstance(current_value, dict):
+                    # For linked objects, compare IDs
+                    if current_value.get('id') != new_value:
+                        has_changes = True
+                        break
+                elif key == "custom_fields":
+                    if _custom_fields_subset_changed(
+                        current_value, new_value, ignore=("vm_last_sync",)
+                    ):
+                        has_changes = True
+                        break
+                elif str(current_value) != str(new_value): # General comparison (handles None vs "")
+                    has_changes = True
+                    break
             
             if not has_changes:
                 logger.info(f"VM {final_target_name_for_netbox_payload}: No changes detected in the main VM object (NetBox ID: {netbox_vm_to_update.id}).")
@@ -600,11 +735,7 @@ def sync_to_netbox(
                     logger.info(f"VM {final_target_name_for_netbox_payload} created with ID: {new_netbox_vm_obj.id}.")
                     synced_netbox_vm_object_for_children = new_netbox_vm_obj
                     successfully_synced_vms +=1
-                    # Add the newly created VM to our local caches so it can be found by subsequent operations if needed
-                    existing_netbox_vms[new_netbox_vm_obj.name] = new_netbox_vm_obj
-                    if new_netbox_vm_obj.name not in existing_nb_vms_in_scope_by_name_and_vmid:
-                        existing_nb_vms_in_scope_by_name_and_vmid[new_netbox_vm_obj.name] = {}
-                    existing_nb_vms_in_scope_by_name_and_vmid[new_netbox_vm_obj.name][proxmox_vmid] = new_netbox_vm_obj
+                    # Add the newly created VM to the local cache so later operations can reuse it.
                     existing_netbox_vms_by_vmid_cf_in_scope[proxmox_vmid] = new_netbox_vm_obj
                 else:
                     logger.error(f"Failed to create VM {final_target_name_for_netbox_payload}, pynetbox object not returned.")
@@ -615,7 +746,12 @@ def sync_to_netbox(
 
         # Synchronize interfaces and disks if we have a NetBox VM object
         if synced_netbox_vm_object_for_children:
-            sync_vm_interfaces(nb, synced_netbox_vm_object_for_children, vm_data.get("proxmox_network_interfaces", []))
+            sync_vm_interfaces(
+                nb,
+                synced_netbox_vm_object_for_children,
+                vm_data.get("proxmox_network_interfaces", []),
+                netbox_site_id=cluster_site_id,
+            )
             sync_vm_virtual_disks(nb, synced_netbox_vm_object_for_children, vm_data.get("proxmox_virtual_disks", []))
 
             # --- Set Primary IP for the VM ---
@@ -687,7 +823,7 @@ def mark_orphaned_vms_as_deleted(
         cluster_name: The name of the NetBox cluster to check.
         active_proxmox_vm_identities: A set of (name, vmid) tuples for VMs currently active in Proxmox.
     """
-    if not nb: return
+    if not nb: return 0, 0
     logger.info(f"Checking for orphaned VMs in NetBox cluster '{cluster_name}'...")
     logger.debug(f"Active Proxmox VM identities provided for orphan check: {active_proxmox_vm_identities}")
     orphans_marked_count = 0
@@ -696,7 +832,7 @@ def mark_orphaned_vms_as_deleted(
     cluster_obj = nb.virtualization.clusters.get(name=cluster_name)
     if not cluster_obj:
         logger.error(f"Cluster '{cluster_name}' not found in NetBox. Cannot check for orphans.")
-        return
+        return 0, 0
 
     # Get all VMs in NetBox associated with this cluster
     netbox_vms_in_cluster = list(nb.virtualization.virtual_machines.filter(cluster_id=cluster_obj.id))
@@ -705,39 +841,38 @@ def mark_orphaned_vms_as_deleted(
         return orphans_marked_count, orphan_errors_count
 
     current_timestamp_iso = datetime.now(timezone.utc).isoformat()
+    active_vmids = {vmid for _, vmid in active_proxmox_vm_identities}
 
     for nb_vm in netbox_vms_in_cluster:
-        is_orphaned = True # Assume orphaned until proven otherwise
         nb_vm_name = nb_vm.name
-        nb_vm_vmid_cf = nb_vm.custom_fields.get("vmid")
-        nb_vm_vmid: Optional[int] = None
-        if isinstance(nb_vm_vmid_cf, (int, float)): nb_vm_vmid = int(nb_vm_vmid_cf)
-        elif isinstance(nb_vm_vmid_cf, str) and nb_vm_vmid_cf.isdigit(): nb_vm_vmid = int(nb_vm_vmid_cf)
+        nb_vm_vmid = _get_vmid_from_nb_vm(nb_vm)
 
-        # Check if the NetBox VM (name, vmid) is in the active Proxmox set
-        logger.debug(f"Checking NetBox VM '{nb_vm_name}' (ID: {nb_vm.id}, VMID CF: {nb_vm_vmid}) against active Proxmox identities.")
-        if nb_vm_vmid is not None and (nb_vm_name, nb_vm_vmid) in active_proxmox_vm_identities:
-            is_orphaned = False
-            logger.debug(f"Match found by (name, vmid): ('{nb_vm_name}', {nb_vm_vmid}) is in active set.")
-        # Check if the NetBox VM (original_name_candidate, vmid) is in the active Proxmox set
-        # This handles cases where the NetBox VM name might have already been "Name (vmid)"
-        elif nb_vm_vmid is not None: # Only perform this check if we have a VMID from NetBox
-            original_name_candidate = nb_vm_name.removesuffix(f" ({nb_vm_vmid})").strip()
-            if (original_name_candidate, nb_vm_vmid) in active_proxmox_vm_identities:
-                is_orphaned = False
-        
-        if is_orphaned:
-            current_vm_status_cf = nb_vm.custom_fields.get("vm_status")
-            if current_vm_status_cf != "Deleted": # Only mark if not already deleted
-                logger.info(f"NetBox VM '{nb_vm_name}' (ID: {nb_vm.id}, VMID CF: {nb_vm_vmid}) is orphaned. Marking as 'Deleted'.")
-                try:
-                    nb_vm.update({
-                        "custom_fields": {"vm_status": "Deleted", "vm_last_sync": current_timestamp_iso}
-                    })
-                    orphans_marked_count += 1
-                except pynetbox.core.query.RequestError as e:
-                    logger.error(f"Error marking NetBox VM '{nb_vm_name}' as 'Deleted': {e.error if hasattr(e, 'error') else e}")
-                    orphan_errors_count +=1
+        # VMs created outside this tool do not have a vmid and cannot be
+        # reliably matched; leave them untouched instead of marking them deleted.
+        if nb_vm_vmid is None:
+            logger.warning(
+                f"NetBox VM '{nb_vm_name}' (ID: {nb_vm.id}) has no 'vmid' custom field; "
+                "skipping orphan evaluation for it."
+            )
+            continue
+
+        # Match by vmid only: it is stable across Proxmox renames, whereas
+        # matching by name would mark renamed VMs as orphaned.
+        if nb_vm_vmid in active_vmids:
+            logger.debug(f"NetBox VM '{nb_vm_name}' (ID: {nb_vm.id}, VMID {nb_vm_vmid}) is active in Proxmox.")
+            continue
+
+        current_vm_status_cf = nb_vm.custom_fields.get("vm_status")
+        if current_vm_status_cf != "Deleted": # Only mark if not already deleted
+            logger.info(f"NetBox VM '{nb_vm_name}' (ID: {nb_vm.id}, VMID CF: {nb_vm_vmid}) is orphaned. Marking as 'Deleted'.")
+            try:
+                nb_vm.update({
+                    "custom_fields": {"vm_status": "Deleted", "vm_last_sync": current_timestamp_iso}
+                })
+                orphans_marked_count += 1
+            except pynetbox.core.query.RequestError as e:
+                logger.error(f"Error marking NetBox VM '{nb_vm_name}' as 'Deleted': {e.error if hasattr(e, 'error') else e}")
+                orphan_errors_count +=1
     logger.info(f"Orphan check completed. {orphans_marked_count} VM(s) marked as 'Deleted'. {orphan_errors_count} errors during marking.")
     return orphans_marked_count, orphan_errors_count
 
@@ -964,9 +1099,10 @@ def sync_proxmox_node_to_netbox_device(
     custom_fields = {k:v for k,v in custom_fields.items() if v is not None}
 
     # Step 3: Prepare main payload for the NetBox Device
+    role_field = _netbox_device_role_field(nb)
     device_payload = {
         "name": node_name,
-        "role": dev_role.id if dev_role else None, # Corrected key to 'role' (pynetbox handles object or ID)
+        role_field: dev_role.id if dev_role else None,
         "device_type": dev_type.id if dev_type else None,
         "site": site.id if site else None, # site is an object, use .id
         "platform": platform, # platform is already an ID (int) or None
@@ -976,20 +1112,46 @@ def sync_proxmox_node_to_netbox_device(
     # Remove None values from the main payload
     device_payload = {k:v for k,v in device_payload.items() if v is not None}
 
+    def _device_payload_with_legacy_role(payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Retry payload using NetBox <4.2's device_role field."""
+        legacy = dict(payload)
+        legacy.pop("role", None)
+        if dev_role:
+            legacy["device_role"] = dev_role.id
+        return legacy
+
     # Step 4: Get, create, or update the NetBox Device
-    netbox_device_obj = nb.dcim.devices.get(name=node_name)
+    device_lookup = {"name": node_name}
+    if site:
+        device_lookup["site_id"] = site.id
+    netbox_device_obj = nb.dcim.devices.get(**device_lookup)
     if netbox_device_obj:
         logger.info(f"Updating existing NetBox Device: {node_name} (ID: {netbox_device_obj.id})")
-        try: 
+        try:
             if not netbox_device_obj.update(device_payload):
                 logger.warning(f"NetBox Device '{node_name}' update call returned False. Check NetBox logs for details.")
-        except pynetbox.core.query.RequestError as e: 
-            logger.error(f"Error updating NetBox Device '{node_name}': {e.error if hasattr(e, 'error') else e}")
+        except pynetbox.core.query.RequestError as e:
+            if role_field == "role" and dev_role:
+                logger.warning(f"Update with 'role' failed, retrying with legacy 'device_role' field: {e.error if hasattr(e, 'error') else e}")
+                try:
+                    netbox_device_obj.update(_device_payload_with_legacy_role(device_payload))
+                except pynetbox.core.query.RequestError as e_retry:
+                    logger.error(f"Error updating NetBox Device '{node_name}': {e_retry.error if hasattr(e_retry, 'error') else e_retry}")
+            else:
+                logger.error(f"Error updating NetBox Device '{node_name}': {e.error if hasattr(e, 'error') else e}")
     else:
         logger.info(f"Creating new NetBox Device: {node_name}")
-        try: netbox_device_obj = nb.dcim.devices.create(**device_payload)
-        except pynetbox.core.query.RequestError as e: 
-            logger.error(f"Error creating NetBox Device '{node_name}': {e.error if hasattr(e, 'error') else e}")
+        try:
+            netbox_device_obj = nb.dcim.devices.create(**device_payload)
+        except pynetbox.core.query.RequestError as e:
+            if role_field == "role" and dev_role:
+                logger.warning(f"Create with 'role' failed, retrying with legacy 'device_role' field: {e.error if hasattr(e, 'error') else e}")
+                try:
+                    netbox_device_obj = nb.dcim.devices.create(**_device_payload_with_legacy_role(device_payload))
+                except pynetbox.core.query.RequestError as e_retry:
+                    logger.error(f"Error creating NetBox Device '{node_name}': {e_retry.error if hasattr(e_retry, 'error') else e_retry}")
+            else:
+                logger.error(f"Error creating NetBox Device '{node_name}': {e.error if hasattr(e, 'error') else e}")
 
     # Step 5: Synchronize Node Interfaces and IPs
     if netbox_device_obj:

@@ -28,7 +28,8 @@ This tool provides a user-friendly interface to connect to one or more Proxmox V
     *   Allows mapping to NetBox Site, Device Role, Manufacturer, Device Type, and Platform.
     *   Syncs node hardware details (CPU model, sockets, cores, total memory, root FS size) to custom fields.
     *   Syncs node network interfaces (physical, bridges, bonds, VLANs) with their IP addresses to the NetBox Device.
-*   **Orphan Handling:** Marks NetBox VMs as "Deleted" (via a custom field) if they no longer exist in Proxmox.
+*   **Orphan Handling:** Marks NetBox VMs as "Deleted" (via a custom field) if they no longer exist in Proxmox. The check is skipped when multiple configured nodes share the same NetBox cluster name, to avoid deleting VMs from other nodes.
+*   **Stable VM Naming:** If several Proxmox VMs share a base name, all of them use a deterministic `Name (vmid)` form in NetBox, so names no longer change between sync runs.
 *   **Configuration Management:**
     *   Settings dialog to manage global NetBox connection details and Proxmox node configurations.
     *   Configurations are stored in a local `.env` file or managed via the GUI.
@@ -43,10 +44,10 @@ However, ProxSyncBox will preserve interfaces in NetBox if their standard boolea
 
 ## Prerequisites
 
-*   **Python:** Version 3.8 or higher.
+*   **Python:** Version 3.10 or higher.
 *   **Proxmox VE:** A running Proxmox VE environment with API access.
     *   An API token for authentication is recommended.
-*   **NetBox:** A running NetBox instance (version 3.x or higher recommended) with API access.
+*   **NetBox:** A running NetBox instance (version 3.x or higher recommended) with API access. Device role handling adapts automatically to the `role` field introduced in NetBox 4.2 and the legacy `device_role` field.
     *   An API token with appropriate permissions (read, create, update, delete for virtualization and DCIM components).
 
 ### Creating a Proxmox VE API Token
@@ -138,6 +139,17 @@ You will use this token as the `NETBOX_TOKEN` in the ProxSyncBox configuration.
     ```bash
     pip install -r requirements.txt
     ```
+
+    Alternatively, with [uv](https://docs.astral.sh/uv/):
+    ```bash
+    uv sync --python 3.13
+    ```
+    `uv` installs the dependencies declared in `pyproject.toml` and uses the locked versions in `uv.lock`.
+4.  **Create the local configuration file:**
+    ```bash
+    cp .env.example .env
+    ```
+    Then edit `.env` (or use the GUI) with your real credentials. The `.env` file is ignored by Git and is written with user-only permissions on POSIX systems.
 ### Proxmox API Permissions
 For full functionality, including the discovery of IP addresses via the QEMU Guest Agent, the Proxmox API token used by the application needs the following permissions (or a role that includes them, such as `PVEVMAdmin`):
 - `VM.Audit` (to read VM configuration)
@@ -153,7 +165,7 @@ The application settings are stored in a `.env` file in the application's root d
 
 *   Launch the application.
 *   Go to **File > Settings**.
-*   **Global Tab:** Configure your NetBox URL, API Token, and the default NetBox Cluster Type name.
+*   **Global Tab:** Configure your NetBox URL, API Token, the default NetBox Cluster Type name, TLS certificate verification and the display log level.
 *   **Proxmox Nodes Tab:** Add, edit, or remove Proxmox node configurations.
     *   When adding/editing a node, you'll provide Proxmox connection details and specify how the node and its VMs should be represented in NetBox.
 *   Saving settings in the GUI will update the `.env` file.
@@ -168,11 +180,13 @@ If the `.env` file does not exist, the application will attempt to create an emp
 NETBOX_URL=https://netbox.example.com
 NETBOX_TOKEN=your_netbox_api_token_here
 NETBOX_CLUSTER_TYPE_NAME=Proxmox VE
+NETBOX_VERIFY_SSL=true
+LOG_LEVEL=INFO
 
 # Proxmox Node Configurations
 
 # Node: pve-cluster-main-node1
-PROXMOX_NODE_PVE-CLUSTER-MAIN-NODE1_ID_NAME=pve-cluster-main-node1
+PROXMOX_NODE_PVE-CLUSTER-MAIN-NODE1_ID_NAME=PVE-CLUSTER-MAIN-NODE1
 PROXMOX_NODE_PVE-CLUSTER-MAIN-NODE1_HOST=192.168.1.10
 PROXMOX_NODE_PVE-CLUSTER-MAIN-NODE1_NODE_NAME=node1
 PROXMOX_NODE_PVE-CLUSTER-MAIN-NODE1_USER=root@pam
@@ -187,7 +201,7 @@ PROXMOX_NODE_PVE-CLUSTER-MAIN-NODE1_NETBOX_NODE_PLATFORM_NAME=
 PROXMOX_NODE_PVE-CLUSTER-MAIN-NODE1_VERIFY_SSL=false
 
 # Node: lab-node-alpha
-PROXMOX_NODE_LAB-NODE-ALPHA_ID_NAME=lab-node-alpha
+PROXMOX_NODE_LAB-NODE-ALPHA_ID_NAME=LAB-NODE-ALPHA
 PROXMOX_NODE_LAB-NODE-ALPHA_HOST=lab-pve.internal
 PROXMOX_NODE_LAB-NODE-ALPHA_NODE_NAME=lab-pve-alpha
 PROXMOX_NODE_LAB-NODE-ALPHA_USER=sync_user@pve
@@ -204,10 +218,14 @@ PROXMOX_NODE_LAB-NODE-ALPHA_VERIFY_SSL=true
 *   `NETBOX_URL`: The full base URL of your NetBox instance (e.g., `https://netbox.yourdomain.com`).
 *   `NETBOX_TOKEN`: Your NetBox API token.
 *   `NETBOX_CLUSTER_TYPE_NAME`: The name for the Cluster Type in NetBox that will be used for Proxmox clusters (e.g., "Proxmox VE"). Defaults to "Proxmox VE" if not set. This type will be created in NetBox if it doesn't exist.
+*   `NETBOX_VERIFY_SSL`: Set to `true` (default) to validate the NetBox TLS certificate. Set to `false` only for self-signed certificates.
+*   `LOG_LEVEL`: Minimum log level displayed in the GUI (`DEBUG`, `INFO`, `WARNING` or `ERROR`). Defaults to `INFO`.
+
+> **Security note:** `.env` contains API tokens and optionally SSH passwords in plain text. It is excluded by `.gitignore` and created with `600` permissions on POSIX, but avoid copying it into backups, tickets or chat messages. Prefer SSH keys over passwords and use dedicated API tokens with minimal privileges.
 
 **Proxmox Node Settings:**
 
-Each Proxmox node configuration is prefixed with `PROXMOX_NODE_<ID_NAME>_`, where `<ID_NAME>` is a unique identifier you define for the node configuration (e.g., `PVE-CLUSTER-MAIN-NODE1` in the example).
+Each Proxmox node configuration is prefixed with `PROXMOX_NODE_<ID_NAME>_`, where `<ID_NAME>` is a unique identifier you define for the node configuration (e.g., `pve-cluster-main-node1` in the example). The ID may contain hyphens and underscores. The prefix is the canonical identifier used by the application; keep the `ID_NAME` value identical to it for clarity.
 
 *   `PROXMOX_NODE_<ID_NAME>_ID_NAME`: The unique identifier for this node configuration. **Must match the `<ID_NAME>` used in the prefix.**
 *   `PROXMOX_NODE_<ID_NAME>_HOST`: The hostname or IP address of the Proxmox VE server.
@@ -226,7 +244,7 @@ Each Proxmox node configuration is prefixed with `PROXMOX_NODE_<ID_NAME>_`, wher
 *   `PROXMOX_NODE_<ID_NAME>_NETBOX_NODE_DEVICE_TYPE_NAME`: (Optional) The name of the NetBox Device Type (e.g., "Dell PowerEdge R740").
 *   `PROXMOX_NODE_<ID_NAME>_NETBOX_NODE_PLATFORM_NAME`: (Optional) The name of the NetBox Platform. If left empty, the application will attempt to use "Proxmox VE [version]" based on the fetched PVE version.
 
-**Note:** Boolean values (`VERIFY_SSL`) should be `true` or `false`.
+**Note:** Boolean values (`VERIFY_SSL`, `ENABLE_SSH_MAC_FETCH`, `NETBOX_VERIFY_SSL`) should be `true` or `false`.
 
 ## Running the Application
 
@@ -234,6 +252,24 @@ Once dependencies are installed and configuration is set up (at least minimally 
 
 ```bash
 python gui_app.py
+```
+
+Or with uv:
+
+```bash
+uv run python gui_app.py
+```
+
+### Running Tests
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+Or with uv:
+
+```bash
+uv run python -m unittest discover -s tests -v
 ```
 
 ## Usage
@@ -300,7 +336,7 @@ For full functionality, especially for storing Proxmox-specific details, the app
 **For Virtual Machines (Content Type: virtualization | virtual machine):**
 
 *   `vm_status` (Type: Text or Selection, e.g., "Deployed", "Deleted") - Used to mark VMs that are no longer in Proxmox.
-*   `vm_last_sync` (Type: Date/Time) - Timestamp of the last successful sync.
+*   `vm_last_sync` (Type: Date/Time) - Timestamp of the last sync run that actually changed the VM.
 *   `vmid` (Type: Integer) - Proxmox VM/LXC ID.
 *   `cpu_sockets` (Type: Integer) - Number of CPU sockets (for QEMU).
 *   `min_memory_mb` (Type: Integer) - Minimum allocated memory in MB (for QEMU).
@@ -365,6 +401,7 @@ This application is built with Python and PyQt6 and should run on any operating 
     *   Check firewall rules.
     *   If using SSL, ensure `verify_ssl` is set appropriately. For self-signed certificates on Proxmox, set it to `false`.
 *   **NetBox API Token Permissions:** Ensure your NetBox API token has sufficient permissions to create, read, update, and delete the relevant objects (VMs, interfaces, clusters, tags, devices, etc.).
+*   **TLS Errors / Self-Signed NetBox:** If NetBox uses a self-signed certificate, set `NETBOX_VERIFY_SSL=false` in the Global settings tab or `.env`. Keep it `true` whenever the certificate is valid.
 *   **Missing Custom Fields:** If data doesn't appear in certain NetBox fields, ensure the corresponding custom fields (as listed above) are created in NetBox with the correct content type and name.
 
 ## Dependencies
@@ -376,6 +413,7 @@ The core Python dependencies are:
 *   `pynetbox`: Python client for the NetBox API.
 *   `python-dotenv`: For managing settings in the `.env` file.
 *   `requests`: HTTP library (often a sub-dependency, but listed for clarity).
+*   `paramiko`: SSH client used for the optional MAC address fallback.
 
 (See `requirements.txt` for a full list of direct dependencies).
 

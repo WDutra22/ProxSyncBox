@@ -1,6 +1,6 @@
 import sys
 import logging
-import threading
+from collections import deque
 
 from PyQt6.QtGui import QAction # Para menu
 from PyQt6.QtWidgets import (
@@ -9,8 +9,8 @@ from PyQt6.QtWidgets import (
     QGroupBox, QMessageBox, QSpacerItem, QSizePolicy
 )
 from PyQt6.QtCore import Qt, QObject, pyqtSlot as Slot, QThread, pyqtSignal as Signal
-import logging # Import logging module
 from config_loader import load_app_config, save_app_config # Config loader functions
+from config_manager import save_setting # For persisting live changes (e.g. log level)
 from config_models import ProxmoxNodeConfig, GlobalSettings # Config models
 from proxmox_handler import get_proxmox_api_client, fetch_vms_and_lxc, fetch_proxmox_node_details
 from netbox_handler import get_netbox_api_client
@@ -18,6 +18,8 @@ from sync_orchestrator import sync_to_netbox, mark_orphaned_vms_as_deleted, sync
 from utils import QtLogHandler
 from typing import Optional # Import Optional # type: ignore
 from settings_dialog import SettingsDialog # Import the settings dialog
+
+logger = logging.getLogger(__name__)
 
 class WorkerSignals(QObject):
     finished = Signal()
@@ -39,7 +41,8 @@ class ProxmoxToNetboxApp(QMainWindow):
         self.proxmox_api = None
         self.netbox_api = None
         self.all_proxmox_vms = [] # Stores all VMs/LXCs fetched from the selected Proxmox node
-        self.all_log_messages = [] # Stores all incoming log messages for filtering/clearing
+        self.all_log_messages = deque(maxlen=5000) # Bounded log history for filtering
+        self._loading_configs = False
 
         self._setup_ui() # Setup UI first so log widgets exist
         self.vm_checkboxes_map = {} # Maps VM ID to its QCheckBox widget in the UI
@@ -81,8 +84,11 @@ class ProxmoxToNetboxApp(QMainWindow):
     @Slot(str)
     def append_log_message(self, message):
         """Appends a log message to the QTextEdit in the GUI."""
-        self.all_log_messages.append(message) # Store the message first
-        self._apply_log_filter() # Re-apply filter whenever a new message arrives (will check if widgets exist)
+        self.all_log_messages.append(message)
+        # Append incrementally instead of re-rendering the whole history for
+        # every new message; the full history is only re-rendered on filter changes.
+        if self.log_filter_input.text().lower() in message.lower():
+            self.log_text_edit.append(message)
 
     def _setup_menu(self):
         menubar = self.menuBar()
@@ -209,6 +215,7 @@ class ProxmoxToNetboxApp(QMainWindow):
         self.log_text_edit = QTextEdit() # Create the log display area
         self.log_text_edit.setReadOnly(True)
         self.log_text_edit.setLineWrapMode(QTextEdit.LineWrapMode.NoWrap) # Optional: for better readability
+        self.log_text_edit.document().setMaximumBlockCount(5000)
         log_area_main_layout.addWidget(self.log_text_edit) # Add log display to the groupbox
 
         main_layout.addWidget(log_area_groupbox) # Add the entire log area to the main window layout
@@ -219,11 +226,18 @@ class ProxmoxToNetboxApp(QMainWindow):
         Changes the logging level of the QtLogHandler based on the combobox selection.
         """
         selected_level_str = self.log_level_combobox.currentText()
+        if not hasattr(self, 'qt_log_handler'):
+            return
         level = logging.getLevelName(selected_level_str.upper())
         self.qt_log_handler.setLevel(level)
         self.logger.info(f"Log display level changed to {selected_level_str}")
-        # Optionally save the new level to settings immediately
-        # self.global_settings.log_level = selected_level_str # Update the object
+        # Persist the choice so it survives application restarts.
+        if self.global_settings is not None and not self._loading_configs:
+            self.global_settings.log_level = selected_level_str
+            try:
+                save_setting("LOG_LEVEL", selected_level_str)
+            except Exception as e:
+                self.logger.error(f"Could not persist log level: {e}")
 
     def clear_vm_list_display(self):
         """Removes all VM/LXC checkboxes from the UI and clears the internal map."""
@@ -241,6 +255,7 @@ class ProxmoxToNetboxApp(QMainWindow):
         Attempts to re-select the previously selected node.
         """
         # Store the ID of the currently selected node to try to re-select it after reload
+        self._loading_configs = True
         previously_selected_id_name = None
         if self.selected_node_config:
             previously_selected_id_name = self.selected_node_config.id_name
@@ -254,14 +269,22 @@ class ProxmoxToNetboxApp(QMainWindow):
             QMessageBox.warning(self, "Configuration Incomplete",
                                  "NetBox URL is not configured. Please set it via File > Settings.")
             self.logger.warning("NetBox URL not configured.")
-        else: # Attempt to connect to NetBox
-            self.netbox_api = get_netbox_api_client(self.global_settings.netbox_url, self.global_settings.netbox_token)
+        else: # Attempt to create the NetBox API client
+            self.netbox_api = get_netbox_api_client(
+                self.global_settings.netbox_url,
+                self.global_settings.netbox_token,
+                verify_ssl=self.global_settings.netbox_verify_ssl,
+            )
             if not self.netbox_api:
-                QMessageBox.critical(self, "NetBox Connection Error", f"Failed to connect to NetBox at {self.global_settings.netbox_url}.")
-                self.logger.error(f"Failed to connect to NetBox at {self.global_settings.netbox_url}.")
+                QMessageBox.critical(
+                    self, "NetBox Configuration Error",
+                    f"Could not initialize the NetBox API client for {self.global_settings.netbox_url}. "
+                    "Check the URL and token in File > Settings."
+                )
+                self.logger.error(f"Could not initialize the NetBox API client for {self.global_settings.netbox_url}.")
 
         # Apply loaded log level from global settings
-        loaded_log_level_str = self.global_settings.log_level.upper()
+        loaded_log_level_str = (self.global_settings.log_level or "INFO").upper()
         try:
             loaded_log_level = logging.getLevelName(loaded_log_level_str)
             # Set the handler level, not the logger's main level, which is already DEBUG
@@ -303,6 +326,7 @@ class ProxmoxToNetboxApp(QMainWindow):
                 self.on_node_selected(current_index_to_select) # Call manually to ensure connection logic runs for the re-selected node
             
         self._update_button_states()
+        self._loading_configs = False
 
     def open_settings_dialog(self, select_tab_index=0):
         """
@@ -342,12 +366,8 @@ class ProxmoxToNetboxApp(QMainWindow):
         self.load_vms_button.setEnabled(proxmox_ready)
         self.sync_node_to_device_button.setEnabled(proxmox_ready and netbox_ready)
 
-        # O botão de sincronia de VMs (self.sync_button) depende também da lista de VMs estar carregada
-        # e do NetBox estar pronto.
-        # Seu estado é mais especificamente gerenciado em populate_vm_list_display e on_load_vms_finished.
-        # No entanto, se o NetBox não estiver pronto, ele definitivamente deve estar desabilitado.
-        if not netbox_ready:
-            self.sync_button.setEnabled(False)
+        # O botão de sincronia de VMs depende de NetBox pronto e de VMs carregadas.
+        self.sync_button.setEnabled(netbox_ready and bool(self.all_proxmox_vms))
 
     @Slot(int)
     def on_node_selected(self, index):
@@ -435,16 +455,15 @@ class ProxmoxToNetboxApp(QMainWindow):
             self.vm_checkboxes_map[vm_id] = checkbox
 
         self.logger.info(f"Found {len(vms_data)} VMs/LXCs.")
-        # Enable sync button if NetBox is ready
-        self.sync_button.setEnabled(bool(self.netbox_api and self.global_settings and self.global_settings.netbox_url))
+        self._update_button_states()
 
     @Slot()
     def on_load_vms_finished(self):
         """Handles completion of the LoadVMsWorker thread."""
-        self.load_vms_button.setEnabled(True)
         if self.thread and self.thread.isRunning():
             self.thread.quit()
             self.thread.wait()
+        self._update_button_states()
 
     def select_all_vms(self):
         """Checks all VM/LXC checkboxes."""
@@ -476,6 +495,24 @@ class ProxmoxToNetboxApp(QMainWindow):
 
         vms_to_sync_data = [vm for vm in self.all_proxmox_vms if vm.get('vmid') in selected_vm_ids]
 
+        # The orphan check compares every VM in the target NetBox cluster with the
+        # VMs loaded from this single Proxmox node. If another configured node
+        # shares the same cluster name, VMs from that node would look orphaned, so
+        # skip the destructive check in that case.
+        same_cluster_nodes = [
+            cfg for cfg in self.proxmox_configs.values()
+            if cfg.netbox_cluster_name == self.selected_node_config.netbox_cluster_name
+            and cfg.id_name != self.selected_node_config.id_name
+        ]
+        allow_orphan_check = not same_cluster_nodes
+        if same_cluster_nodes:
+            self.logger.warning(
+                "Orphan check disabled: cluster '%s' is also used by node(s) %s. "
+                "Sync all nodes in that cluster together or use distinct cluster names.",
+                self.selected_node_config.netbox_cluster_name,
+                ", ".join(cfg.id_name for cfg in same_cluster_nodes),
+            )
+
         # Disable buttons during sync
         self.sync_button.setEnabled(False)
         self.load_vms_button.setEnabled(False)
@@ -485,7 +522,8 @@ class ProxmoxToNetboxApp(QMainWindow):
         self.sync_worker_obj = SyncWorker(
             self.netbox_api, vms_to_sync_data, self.selected_node_config.netbox_cluster_name,
             self.all_proxmox_vms, # Pass all VMs for orphan check
-            self.global_settings # Pass global_settings
+            self.global_settings, # Pass global_settings
+            allow_orphan_check=allow_orphan_check,
         )
         self.sync_worker_obj.moveToThread(self.sync_thread)
 
@@ -562,32 +600,26 @@ class ProxmoxToNetboxApp(QMainWindow):
     @Slot()
     def on_sync_worker_finished(self):
         """Handles the finished signal from SyncWorker, re-enabling buttons."""
-        self.sync_button.setEnabled(True)
-        self.load_vms_button.setEnabled(True)
-        self.sync_node_to_device_button.setEnabled(True) # Re-enable node sync button
         if self.sync_thread and self.sync_thread.isRunning():
             self.sync_thread.quit()
             self.sync_thread.wait()
+        self._update_button_states()
     
     @Slot()
     def on_node_sync_worker_finished(self):
         """Handles the finished signal from NodeSyncWorker, re-enabling buttons."""
-        self.sync_node_to_device_button.setEnabled(True)
-        self.load_vms_button.setEnabled(True)
-        self.sync_button.setEnabled(True) # Re-enable VM sync button
         if self.node_sync_thread and self.node_sync_thread.isRunning():
             self.node_sync_thread.quit()
             self.node_sync_thread.wait()
+        self._update_button_states()
 
     @Slot(str)
     def on_worker_error(self, error_message):
         """Handles error signals from any worker thread."""
         self.logger.error(f"Worker Error: {error_message}")
         QMessageBox.critical(self, "Worker Error", error_message)
-        # Re-enable buttons if a worker fails
-        self.load_vms_button.setEnabled(True)
-        self.sync_button.setEnabled(True)
-        self.sync_node_to_device_button.setEnabled(True)
+        # Re-enable buttons according to the current API/VM state
+        self._update_button_states()
 
 class LoadVMsWorker(QObject):
     """
@@ -613,13 +645,14 @@ class SyncWorker(QObject):
     """
     Worker QObject to synchronize VMs/LXCs to NetBox in a separate thread.
     """
-    def __init__(self, netbox_api, vms_to_sync, cluster_name, all_proxmox_vms_for_orphan_check, global_settings: Optional[GlobalSettings]):
+    def __init__(self, netbox_api, vms_to_sync, cluster_name, all_proxmox_vms_for_orphan_check, global_settings: Optional[GlobalSettings], allow_orphan_check: bool = True):
         super().__init__()
         self.netbox_api = netbox_api
         self.vms_to_sync = vms_to_sync
         self.global_settings = global_settings
         self.cluster_name = cluster_name
         self.all_proxmox_vms_for_orphan_check = all_proxmox_vms_for_orphan_check
+        self.allow_orphan_check = allow_orphan_check
         self.signals = WorkerSignals()
 
     @Slot()
@@ -638,18 +671,22 @@ class SyncWorker(QObject):
             
             # Prepare data for orphan check: set of (name, vmid) tuples
             active_proxmox_vm_identities = {(vm['name'], vm['vmid']) for vm in self.all_proxmox_vms_for_orphan_check if 'name' in vm and 'vmid' in vm}
-            orphans_marked, orphan_errors = mark_orphaned_vms_as_deleted(
-                self.netbox_api, 
-                self.cluster_name, 
-                active_proxmox_vm_identities # Pass the set of tuples
-            )
+            if self.allow_orphan_check:
+                orphans_marked, orphan_errors = mark_orphaned_vms_as_deleted(
+                    self.netbox_api,
+                    self.cluster_name,
+                    active_proxmox_vm_identities # Pass the set of tuples
+                )
+            else:
+                orphans_marked, orphan_errors = 0, 0
+                logger.warning("Orphan check skipped because the target cluster is shared with other configured nodes.")
 
             summary_parts = [f"VM Sync: {processed} processed, {succeeded} succeeded."]
             if warnings > 0:
                 summary_parts.append(f"{warnings} had warnings.")
             if errors > 0:
                 summary_parts.append(f"{errors} failed to sync.")
-            summary_parts.append(f"Orphan Check: {orphans_marked} marked as deleted.")
+            summary_parts.append(f"Orphan Check: {orphans_marked} marked as deleted." if self.allow_orphan_check else "Orphan Check: skipped (shared cluster).")
             if orphan_errors > 0:
                 summary_parts.append(f"{orphan_errors} errors during orphan marking.")
             

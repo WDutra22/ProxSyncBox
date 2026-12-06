@@ -2,11 +2,11 @@ import os
 import sys # To determine the application directory
 import logging
 from typing import Dict, Any, Optional, Tuple, List
-from dataclasses import fields, is_dataclass # To iterate over dataclass fields
-from dotenv import dotenv_values, set_key, unset_key # Using set_key/unset_key for initial simplicity
+from dataclasses import fields # To inspect dataclass fields for type conversion
+from dotenv import dotenv_values, set_key, unset_key
 
 # Import ProxmoxNodeConfig to know its fields
-from config_models import ProxmoxNodeConfig # Import from the new models file
+from config_models import ProxmoxNodeConfig
 
 
 logger = logging.getLogger(__name__)
@@ -26,40 +26,143 @@ logger.debug(f".env file path determined: {DOTENV_PATH}")
 
 
 # Expected global keys in .env
-GLOBAL_CONFIG_KEYS = ["NETBOX_URL", "NETBOX_TOKEN", "NETBOX_CLUSTER_TYPE_NAME", "LOG_LEVEL"] # Added LOG_LEVEL
-PROXMOX_NODE_PREFIX = "PROXMOX_NODE_" # Define the missing constant
+GLOBAL_CONFIG_KEYS = [
+    "NETBOX_URL",
+    "NETBOX_TOKEN",
+    "NETBOX_CLUSTER_TYPE_NAME",
+    "NETBOX_VERIFY_SSL",
+    "LOG_LEVEL",
+]
+PROXMOX_NODE_PREFIX = "PROXMOX_NODE_"
+
+# Known node parameter names, longest first so that keys such as
+# NETBOX_NODE_PLATFORM_NAME are matched before any shorter suffix.
+_KNOWN_NODE_PARAMS = sorted(
+    {f.name.upper() for f in fields(ProxmoxNodeConfig)},
+    key=len,
+    reverse=True,
+)
+
+
+def _secure_env_file():
+    """Restricts .env permissions to the current user on POSIX systems."""
+    if os.name == "nt":
+        return
+    try:
+        os.chmod(DOTENV_PATH, 0o600)
+    except OSError as e:
+        logger.warning(f"Could not restrict permissions on '{DOTENV_PATH}': {e}")
+
+
+def _warn_if_env_permissions_open():
+    if os.name == "nt":
+        return
+    try:
+        mode = os.stat(DOTENV_PATH).st_mode & 0o777
+        if mode & 0o077:
+            logger.warning(
+                f"{DOTENV_PATH} is readable by other users (mode {oct(mode)}). "
+                "Run 'chmod 600 .env' to protect stored credentials."
+            )
+    except OSError:
+        pass
+
+
+def _ensure_env_file():
+    if os.path.exists(DOTENV_PATH):
+        return
+    logger.warning(f".env file not found at '{DOTENV_PATH}'. Creating an empty one.")
+    try:
+        fd = os.open(DOTENV_PATH, os.O_CREAT | os.O_WRONLY, 0o600)
+        os.close(fd)
+    except OSError as e:
+        logger.error(f"Could not create .env file at '{DOTENV_PATH}': {e}")
+
+
+def _parse_node_key(key: str) -> Optional[Tuple[str, str]]:
+    """
+    Parses PROXMOX_NODE_<ID>_<PARAM> keys.
+
+    Node IDs may contain underscores. Parameter names are known dataclass
+    fields, so the key is split from the right using the longest matching
+    parameter suffix instead of a naive first-underscore split.
+    """
+    remainder = key[len(PROXMOX_NODE_PREFIX):]
+    for param in _KNOWN_NODE_PARAMS:
+        suffix = f"_{param}"
+        if remainder.endswith(suffix):
+            node_id = remainder[: -len(suffix)]
+            if node_id:
+                return node_id, param.lower()
+    return None
+
+
+def _format_env_value(value: Any) -> str:
+    """
+    Serializes a value so that python-dotenv reads it back unchanged.
+
+    Values are quoted only when necessary. Single quotes are used for values
+    containing ``$`` because python-dotenv performs variable interpolation
+    inside unquoted and double-quoted values.
+    """
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    text = "" if value is None else str(value)
+    if text == "":
+        return '""'
+
+    needs_quoting = (
+        text != text.strip()
+        or any(ch in text for ch in ' #"\'\n\r\t$')
+    )
+    if not needs_quoting:
+        return text
+
+    if "$" in text and "'" not in text and "\n" not in text and "\r" not in text:
+        return f"'{text}'"
+
+    escaped = (
+        text.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
+    return f'"{escaped}"'
+
 
 def load_all_settings() -> Tuple[Dict[str, Any], Dict[str, Dict[str, Any]]]:
     """
     Loads all settings from the .env file.
     Returns a tuple: (global_settings, all_node_settings_raw)
     """
-    if not os.path.exists(DOTENV_PATH):
-        logger.warning(f".env file not found at '{DOTENV_PATH}'. Creating an empty one.")
-        open(DOTENV_PATH, 'a').close() # Create the file if it doesn't exist
+    _ensure_env_file()
+    _warn_if_env_permissions_open()
 
     env_values = dotenv_values(DOTENV_PATH)
-    
+
     global_settings: Dict[str, Any] = {}
     all_node_settings_raw: Dict[str, Dict[str, Any]] = {}
 
     for key, value in env_values.items():
+        if value is None:
+            continue
+
         if key in GLOBAL_CONFIG_KEYS:
             global_settings[key] = value
         elif key.startswith(PROXMOX_NODE_PREFIX):
-            try:
-                parts = key[len(PROXMOX_NODE_PREFIX):].split('_', 1)
-                if len(parts) == 2:
-                    node_id_key = parts[0]
-                    param_name = parts[1].lower() # Node parameters are stored in lowercase internally
+            parsed = _parse_node_key(key)
+            if not parsed:
+                logger.warning(
+                    f"Ignoring Proxmox node key '{key}': unknown parameter suffix."
+                )
+                continue
 
-                    if node_id_key not in all_node_settings_raw:
-                        all_node_settings_raw[node_id_key] = {}
-                    all_node_settings_raw[node_id_key][param_name] = value
-            except Exception as e:
-                logger.error(f"Error parsing Proxmox node configuration key '{key}': {e}")
-                
+            node_id, param_name = parsed
+            all_node_settings_raw.setdefault(node_id, {})[param_name] = value
+
     return global_settings, all_node_settings_raw
+
 
 def save_setting(key: str, value: Optional[str]):
     """Saves or removes a single setting in the .env file."""
@@ -67,8 +170,10 @@ def save_setting(key: str, value: Optional[str]):
         logger.debug(f"Removing key '{key}' from .env file.")
         unset_key(DOTENV_PATH, key, quote_mode="never")
     else:
-        logger.debug(f"Saving key '{key}' with value '{value}' in .env file.")
-        set_key(DOTENV_PATH, key, value, quote_mode="never")
+        logger.debug(f"Saving key '{key}' in .env file.")
+        set_key(DOTENV_PATH, key, str(value), quote_mode="always")
+    _secure_env_file()
+
 
 def save_all_settings(global_settings: Dict[str, Any], node_configs: List[ProxmoxNodeConfig]):
     """
@@ -81,9 +186,9 @@ def save_all_settings(global_settings: Dict[str, Any], node_configs: List[Proxmo
     # Save global settings
     for key in GLOBAL_CONFIG_KEYS:
         value = global_settings.get(key)
-        if value is not None and value != "": # Do not save empty global keys explicitly
-            lines_to_write.append(f"{key}={value}")
-    
+        if value is not None and value != "":  # Do not save empty global keys explicitly
+            lines_to_write.append(f"{key}={_format_env_value(value)}")
+
     lines_to_write.append("\n# Proxmox Node Configurations")
     # Save node configurations
     for node_config in node_configs:
@@ -94,27 +199,19 @@ def save_all_settings(global_settings: Dict[str, Any], node_configs: List[Proxmo
             env_key = f"{PROXMOX_NODE_PREFIX}{node_id}_{param_name_env}"
             value = getattr(node_config, f_field.name)
 
-            if isinstance(value, bool):
-                value_str = str(value).lower() # 'true' or 'false'
-            elif value is None:
-                value_str = "" # Write as an empty key to be ignored on load or removed
-            else:
-                value_str = str(value)
-            
-            # Only write if the value is not None (or an empty string for non-booleans)
-            # Booleans are always written.
-            if value is not None:
-                 if not isinstance(value, bool) and value_str == "" and f_field.default is None:
-                    # Do not write optional fields that are empty and whose default is None
-                    pass
-                 else:
-                    lines_to_write.append(f"{env_key}={value_str}")
+            # Booleans are always written; optional empty fields are omitted.
+            if value is None:
+                continue
+            if not isinstance(value, bool) and value == "" and f_field.default is None:
+                continue
 
+            lines_to_write.append(f"{env_key}={_format_env_value(value)}")
 
     try:
-        with open(DOTENV_PATH, "w") as f:
+        with open(DOTENV_PATH, "w", encoding="utf-8") as f:
             for line in lines_to_write:
                 f.write(line + "\n")
+        _secure_env_file()
         logger.info(f".env file saved successfully at '{DOTENV_PATH}'.")
     except IOError as e:
         logger.error(f"Error writing to .env file at '{DOTENV_PATH}': {e}")

@@ -1,4 +1,3 @@
-import os
 import logging
 from typing import Dict, Any, Optional, Tuple, List
 
@@ -10,10 +9,16 @@ from config_models import ProxmoxNodeConfig, GlobalSettings
 
 logger = logging.getLogger(__name__)
 
-# These will now be properties of a global configuration class or loaded dynamically
-NETBOX_URL: Optional[str] = None
-NETBOX_TOKEN: Optional[str] = None
-NETBOX_CLUSTER_TYPE_NAME: str = "Proxmox VE" # Default
+
+def _as_bool(value: Any, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return str(value).strip().lower() in {"true", "1", "yes", "on"}
+
 
 def load_app_config() -> Tuple[GlobalSettings, Dict[str, ProxmoxNodeConfig]]:
     """
@@ -27,37 +32,50 @@ def load_app_config() -> Tuple[GlobalSettings, Dict[str, ProxmoxNodeConfig]]:
 
     # Process global settings
     gs = GlobalSettings(
-        netbox_url=global_settings_raw.get(GLOBAL_CONFIG_KEYS[0]),
-        netbox_token=global_settings_raw.get(GLOBAL_CONFIG_KEYS[1]),
-        netbox_cluster_type_name=global_settings_raw.get(GLOBAL_CONFIG_KEYS[2], "Proxmox VE"),
-        log_level=global_settings_raw.get(GLOBAL_CONFIG_KEYS[3], "INFO")
+        netbox_url=global_settings_raw.get("NETBOX_URL"),
+        netbox_token=global_settings_raw.get("NETBOX_TOKEN"),
+        netbox_cluster_type_name=global_settings_raw.get(
+            "NETBOX_CLUSTER_TYPE_NAME"
+        ) or "Proxmox VE",
+        netbox_verify_ssl=_as_bool(
+            global_settings_raw.get("NETBOX_VERIFY_SSL"), True
+        ),
+        log_level=global_settings_raw.get("LOG_LEVEL") or "INFO",
     )
-    
-    # Update global variables in the module for compatibility (optional, it's better to access via the GlobalSettings object)
-    global NETBOX_URL, NETBOX_TOKEN, NETBOX_CLUSTER_TYPE_NAME
-    NETBOX_URL = gs.netbox_url
-    NETBOX_TOKEN = gs.netbox_token
-    NETBOX_CLUSTER_TYPE_NAME = gs.netbox_cluster_type_name
 
     # Process node settings
     valid_node_configs: Dict[str, ProxmoxNodeConfig] = {}
     for node_id, params_raw in all_node_settings_raw.items():
-        # Converter params_raw para o formato esperado por ProxmoxNodeConfig
-        # (ex: booleanos, defaults)
-        params_for_dataclass = {"id_name": node_id, **params_raw}
+        # The prefix is the canonical node identifier. This keeps GUI selection,
+        # the in-memory dictionary key and the .env round-trip consistent even
+        # if the ID_NAME value differs in casing from the prefix.
+        params_for_dataclass = {**params_raw, "id_name": node_id}
 
-        # Convert string values from .env to boolean for all boolean fields in ProxmoxNodeConfig
+        # Convert values from .env strings to the types declared by the dataclass.
         for f_info in fields(ProxmoxNodeConfig):
-            if f_info.type == bool and f_info.name in params_for_dataclass:
-                param_val = params_for_dataclass[f_info.name]
-                if isinstance(param_val, str):
-                    params_for_dataclass[f_info.name] = param_val.lower() in ['true', '1', 'yes', 'on']
-                elif isinstance(param_val, (int, float)): # Handle 0 or 1 as bool
-                    params_for_dataclass[f_info.name] = bool(param_val)
-                # If it's already a bool (e.g., from a previous load/save cycle within the same session), it's fine.
+            if f_info.name not in params_for_dataclass:
+                continue
+
+            if f_info.type is bool:
+                params_for_dataclass[f_info.name] = _as_bool(
+                    params_for_dataclass[f_info.name]
+                )
+            elif "int" in str(f_info.type):
+                raw_value = params_for_dataclass[f_info.name]
+                if isinstance(raw_value, str):
+                    if raw_value.strip() == "":
+                        params_for_dataclass[f_info.name] = None
+                    else:
+                        try:
+                            params_for_dataclass[f_info.name] = int(raw_value)
+                        except ValueError:
+                            logger.warning(
+                                f"Invalid integer value for {f_info.name} on node "
+                                f"'{node_id}': {raw_value!r}. Using None."
+                            )
+                            params_for_dataclass[f_info.name] = None
 
         try:
-            # Garantir que todos os campos obrigatórios tenham algum valor (mesmo que default do dataclass)
             # O construtor do dataclass ProxmoxNodeConfig já tem defaults para campos opcionais
             config_obj = ProxmoxNodeConfig(**params_for_dataclass)
             valid_node_configs[node_id] = config_obj

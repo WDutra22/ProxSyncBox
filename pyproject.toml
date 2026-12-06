@@ -1,0 +1,30 @@
+[project]
+name = "proxsyncbox"
+version = "0.1.0"
+description = "Desktop GUI to synchronize Proxmox VE VMs/LXCs and nodes to NetBox"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "PyQt6>=6.5",
+    "proxmoxer>=2.0",
+    "pynetbox>=7.0",
+    "python-dotenv>=1.0",
+    "requests>=2.31",
+    "paramiko>=3.0",
+]
+
+[tool.uv]
+package = false
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+exclude = [".venv", "venv", "build", "dist", ".uv-cache"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
