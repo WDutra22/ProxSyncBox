@@ -159,7 +159,7 @@ For full functionality, including the discovery of IP addresses via the QEMU Gue
 
 ## Configuration
 
-The application settings are stored in a `.env` file in the application's root directory. You can configure the application in two ways:
+The application settings are stored in a `.env` file in the application's root directory. When running from source, this is the project directory. The packaged macOS app stores it in `~/Library/Application Support/ProxSyncBox/.env` (outside the signed bundle). You can configure the application in two ways:
 
 ### 1. Via the GUI
 

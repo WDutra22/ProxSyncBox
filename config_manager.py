@@ -1,4 +1,5 @@
 import os
+import shutil
 import sys # To determine the application directory
 import logging
 from typing import Dict, Any, Optional, Tuple, List
@@ -11,14 +12,40 @@ from config_models import ProxmoxNodeConfig
 
 logger = logging.getLogger(__name__)
 
-# Determine the application directory path
-# If running as a script, __file__ works.
-# If packaged with PyInstaller, sys.executable is more reliable.
+# Determine the application directory path.
+# Running from source: keep the .env next to the sources.
+# Frozen on Windows/Linux: keep the .env next to the executable.
+# Frozen macOS .app: store the .env in Application Support, because writing
+# inside the signed bundle invalidates its code signature.
 if getattr(sys, 'frozen', False):
-    # Application is packaged
-    APP_DIR = os.path.dirname(sys.executable)
+    if sys.platform == "darwin":
+        _config_dir = os.path.join(
+            os.path.expanduser("~"), "Library", "Application Support", "ProxSyncBox"
+        )
+        try:
+            os.makedirs(_config_dir, exist_ok=True)
+        except OSError as e:
+            logger.warning(
+                f"Could not create config directory '{_config_dir}': {e}. "
+                "Falling back to the executable directory."
+            )
+            _config_dir = os.path.dirname(sys.executable)
+
+        # Migrate a .env created by an earlier bundle-local build.
+        _legacy_env = os.path.join(os.path.dirname(sys.executable), ".env")
+        _target_env = os.path.join(_config_dir, ".env")
+        if not os.path.exists(_target_env) and os.path.exists(_legacy_env):
+            try:
+                shutil.copy2(_legacy_env, _target_env)
+                if os.name != "nt":
+                    os.chmod(_target_env, 0o600)
+                logger.info(f"Migrated .env from '{_legacy_env}' to '{_target_env}'.")
+            except OSError as e:
+                logger.warning(f"Could not migrate .env to '{_target_env}': {e}")
+        APP_DIR = _config_dir
+    else:
+        APP_DIR = os.path.dirname(sys.executable)
 else:
-    # Application is running as a script
     APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
 DOTENV_PATH = os.path.join(APP_DIR, ".env")
